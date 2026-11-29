@@ -1,0 +1,185 @@
+
+name: Test Engine V10
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-engine-v10-test
+  cancel-in-progress: false
+
+jobs:
+
+  test-engine-v10:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy simplejson
+
+      - name: Compile engine
+        run: |
+          python -m py_compile engine_v10.py
+          python -m py_compile storage_fast.py
+
+      - name: Verify safety settings
+        run: |
+          python - <<'PY'
+          import config
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("SAFETY SETTINGS PASSED")
+          PY
+
+      - name: Run regression tests
+        run: |
+          python -m unittest \
+            test_paper_engine \
+            test_execution \
+            test_cloud_writer \
+            test_commit_recovery \
+            test_engine_safety
+
+      - name: Test optimized engine routing
+        run: |
+          python - <<'PY'
+          from unittest.mock import patch
+          import engine_v10
+
+          wallet = {"position": None}
+
+          context = {
+              "wallet": wallet,
+              "checkpoint": 123,
+              "cycle_type": "ENTRY_ANALYSIS",
+          }
+
+          with patch(
+              "engine_v10.prepare_entry_event"
+          ) as entry, patch(
+              "engine_v10.prepare_exit_event"
+          ) as exit_monitor:
+
+              engine_v10.prepare_fast_cycle(context)
+
+              entry.assert_called_once_with(wallet, 123)
+              exit_monitor.assert_not_called()
+
+          print("ENTRY ROUTING PASSED")
+
+          wallet = {"position": {"test": True}}
+
+          context = {
+              "wallet": wallet,
+              "checkpoint": None,
+              "cycle_type": "EXIT_MONITOR",
+          }
+
+          with patch(
+              "engine_v10.prepare_entry_event"
+          ) as entry, patch(
+              "engine_v10.prepare_exit_event"
+          ) as exit_monitor:
+
+              engine_v10.prepare_fast_cycle(context)
+
+              exit_monitor.assert_called_once_with(wallet)
+              entry.assert_not_called()
+
+          print("EXIT ROUTING PASSED")
+
+          print("OPTIMIZED ROUTING TESTS PASSED")
+          PY
+
+      - name: Test V10 cloud dry run
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python - <<'PY'
+          from storage import (
+              load_state_exact,
+              load_signal_history,
+              load_last_engine_candle,
+              request_db,
+          )
+
+          from engine_safety import load_safety
+          from engine_v10 import main
+
+          def cloud_snapshot():
+
+              return {
+                  "wallet": load_state_exact(),
+                  "signals": load_signal_history(exact=True),
+                  "checkpoint": load_last_engine_candle(),
+                  "safety": load_safety(),
+                  "events": request_db(
+                      method="GET",
+                      table="engine_events",
+                      params={
+                          "select": "event_id",
+                          "limit": 1,
+                      },
+                      exact=True,
+                  ),
+              }
+
+          before = cloud_snapshot()
+
+          assert before["safety"]["halted"] is True
+          assert before["safety"]["halt_reason"] == "INITIAL_SETUP"
+          assert before["safety"]["pending_event_id"] is None
+          assert before["events"] == []
+
+          print("INITIAL SAFETY LOCK VERIFIED")
+
+          result = main(enable_write=False)
+
+          assert result["status"] == "DRY_RUN"
+          assert result["saved"] is False
+
+          after = cloud_snapshot()
+
+          assert after["wallet"] == before["wallet"]
+          print("WALLET PROTECTION PASSED")
+
+          assert after["signals"] == before["signals"]
+          print("SIGNAL PROTECTION PASSED")
+
+          assert after["checkpoint"] == before["checkpoint"]
+          print("CHECKPOINT PROTECTION PASSED")
+
+          assert after["safety"] == before["safety"]
+          print("PERSISTENT SAFETY PASSED")
+
+          assert after["events"] == before["events"]
+          print("EVENT PROTECTION PASSED")
+
+          print("=" * 45)
+          print("ALL ENGINE V10 TESTS PASSED")
+          print("DATABASE WRITES: NONE")
+          print("LIVE TRADING: DISABLED")
+          print("=" * 45)
+          PY
