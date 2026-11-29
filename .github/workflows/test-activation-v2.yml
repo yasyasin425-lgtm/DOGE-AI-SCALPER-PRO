@@ -1,0 +1,351 @@
+
+name: Test Protected Activation V2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  test-activation-v2:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install requests pandas numpy simplejson
+
+      - name: Compile protected engine
+        run: |
+          python -m py_compile activation.py
+          python -m py_compile shutdown_guard.py
+          python -m py_compile runner.py
+          python -m py_compile engine_v10.py
+
+      - name: Test activation and shutdown
+        run: |
+          python - <<'PY'
+          import os
+          import config
+          import activation
+          import shutdown_guard
+
+          from unittest.mock import patch
+
+          activation.validate_base_config()
+
+          print("01 DEFAULT SAFETY PASSED")
+
+          with patch.dict(os.environ, {}, clear=True):
+
+              try:
+                  activation.activate_paper_mode()
+              except RuntimeError:
+                  pass
+              else:
+                  raise AssertionError(
+                      "Unauthorized activation accepted."
+                  )
+
+          print("02 UNAUTHORIZED ACTIVATION BLOCKED")
+
+          with patch.dict(
+              os.environ,
+              {"DOGE_PAPER_ACTIVATION": "ENABLE_PAPER_ONLY"}
+          ):
+
+              with patch(
+                  "engine_safety.load_safety",
+                  return_value={
+                      "halted": True,
+                      "halt_reason": "INITIAL_SETUP",
+                      "pending_event_id": None,
+                      "pending_event": None,
+                  }
+              ):
+
+                  try:
+                      activation.recover_startup()
+                  except RuntimeError:
+                      pass
+                  else:
+                      raise AssertionError(
+                          "Initial lock bypassed."
+                      )
+
+              print("03 INITIAL LOCK PROTECTED")
+
+              with patch(
+                  "engine_safety.load_safety",
+                  return_value={
+                      "halted": True,
+                      "halt_reason": "PENDING_COMMIT",
+                  }
+              ), patch(
+                  "engine_safety.recover_pending_event",
+                  return_value={
+                      "status": "PENDING_COMMIT_RECOVERED"
+                  }
+              ) as recovery:
+
+                  activation.recover_startup()
+
+                  recovery.assert_called_once_with(
+                      enable_write=True
+                  )
+
+              activation.validate_base_config()
+
+              print("04 STARTUP RECOVERY PASSED")
+
+              with patch(
+                  "activation.recover_startup"
+              ), patch(
+                  "activation.verify_cloud_safety",
+                  return_value=True
+              ), patch(
+                  "runner.install_signal_handlers"
+              ), patch(
+                  "runner.run_loop",
+                  return_value={
+                      "status": "STOPPED",
+                      "completed_cycles": 3,
+                  }
+              ), patch(
+                  "shutdown_guard.drain_open_position",
+                  return_value={
+                      "status": "SAFE_SHUTDOWN",
+                      "position_open": False,
+                  }
+              ) as drain:
+
+                  result = activation.start_paper_runner(3)
+
+                  assert result["position_open"] is False
+
+                  assert result["shutdown_status"] == (
+                      "SAFE_SHUTDOWN"
+                  )
+
+                  drain.assert_called_once_with(
+                      enable_write=True,
+                      max_seconds=420,
+                  )
+
+              activation.validate_base_config()
+
+              print("05 PROTECTED SHUTDOWN PASSED")
+
+              with patch(
+                  "activation.recover_startup"
+              ), patch(
+                  "activation.verify_cloud_safety",
+                  return_value=True
+              ), patch(
+                  "runner.install_signal_handlers"
+              ), patch(
+                  "runner.run_loop",
+                  side_effect=RuntimeError("Test error")
+              ):
+
+                  try:
+                      activation.start_paper_runner(3)
+                  except RuntimeError:
+                      pass
+                  else:
+                      raise AssertionError(
+                          "Expected failure missing."
+                      )
+
+              activation.validate_base_config()
+
+              print("06 ERROR DEACTIVATION PASSED")
+
+          try:
+              shutdown_guard.exit_only_cycle(
+                  enable_write=False
+              )
+          except RuntimeError:
+              pass
+          else:
+              raise AssertionError(
+                  "Unauthorized exit accepted."
+              )
+
+          print("07 EXIT WRITE PROTECTION PASSED")
+
+          with patch(
+              "shutdown_guard.validate_write_mode"
+          ), patch(
+              "shutdown_guard.verify_engine_ready"
+          ), patch(
+              "shutdown_guard.validate_wallet"
+          ), patch(
+              "shutdown_guard.load_state_exact",
+              return_value={"position": None}
+          ):
+
+              result = shutdown_guard.exit_only_cycle(
+                  enable_write=True
+              )
+
+              assert result["status"] == "FLAT"
+
+          print("08 EMPTY POSITION PASSED")
+
+          with patch(
+              "shutdown_guard.validate_write_mode"
+          ), patch(
+              "shutdown_guard.verify_engine_ready"
+          ), patch(
+              "shutdown_guard.validate_wallet"
+          ), patch(
+              "shutdown_guard.load_state_exact",
+              return_value={"position": {"test": True}}
+          ), patch(
+              "shutdown_guard.run_exit_cycle",
+              return_value={
+                  "decision": {"action": "BUY"}
+              }
+          ):
+
+              try:
+                  shutdown_guard.exit_only_cycle(
+                      enable_write=True
+                  )
+              except RuntimeError:
+                  pass
+              else:
+                  raise AssertionError(
+                      "New entry allowed during shutdown."
+                  )
+
+          print("09 NEW ENTRY BLOCKED")
+
+          with patch(
+              "shutdown_guard.validate_write_mode"
+          ), patch(
+              "shutdown_guard.exit_only_cycle",
+              return_value={"status": "POSITION_CLOSED"}
+          ):
+
+              result = shutdown_guard.drain_open_position(
+                  enable_write=True,
+                  max_seconds=10,
+              )
+
+              assert result["status"] == "SAFE_SHUTDOWN"
+              assert result["position_open"] is False
+
+          print("10 POSITION DRAIN PASSED")
+
+          with patch(
+              "shutdown_guard.validate_write_mode"
+          ), patch(
+              "shutdown_guard.time.monotonic",
+              side_effect=[0, 2]
+          ), patch(
+              "shutdown_guard.has_open_position",
+              return_value=True
+          ):
+
+              try:
+                  shutdown_guard.drain_open_position(
+                      enable_write=True,
+                      max_seconds=1,
+                  )
+              except RuntimeError:
+                  pass
+              else:
+                  raise AssertionError(
+                      "Open position timeout ignored."
+                  )
+
+          print("11 SHUTDOWN TIMEOUT PASSED")
+
+          activation.validate_base_config()
+
+          print("ALL LOCAL PROTECTION TESTS PASSED")
+          PY
+
+      - name: Verify cloud safety
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python - <<'PY'
+          import activation
+          import shutdown_guard
+
+          from storage import (
+              load_state_exact,
+              load_signal_history,
+              load_last_engine_candle,
+              request_db,
+          )
+
+          from engine_safety import load_safety
+
+          def snapshot():
+
+              return {
+                  "wallet": load_state_exact(),
+                  "signals": load_signal_history(exact=True),
+                  "checkpoint": load_last_engine_candle(),
+                  "safety": load_safety(),
+                  "events": request_db(
+                      method="GET",
+                      table="engine_events",
+                      params={
+                          "select": "event_id",
+                          "limit": 1,
+                      },
+                      exact=True,
+                  ),
+              }
+
+          before = snapshot()
+
+          assert before["safety"]["halted"] is True
+
+          assert before["safety"]["halt_reason"] == (
+              "INITIAL_SETUP"
+          )
+
+          assert before["safety"]["pending_event_id"] is None
+
+          assert before["events"] == []
+
+          activation.check_activation()
+
+          shutdown_guard.main()
+
+          assert shutdown_guard.has_open_position() is False
+
+          after = snapshot()
+
+          assert before == after
+
+          activation.validate_base_config()
+
+          print("12 CLOUD PROTECTION PASSED")
+          print("=" * 45)
+          print("ALL 12 PROTECTION TESTS PASSED")
+          print("DATABASE WRITES: NONE")
+          print("LIVE TRADING: DISABLED")
+          print("=" * 45)
+          PY
