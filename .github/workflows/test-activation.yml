@@ -1,0 +1,271 @@
+
+name: Test Safe Paper Activation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  test-activation:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy simplejson
+
+      - name: Compile activation
+        run: |
+          python -m py_compile activation.py
+          python -m py_compile runner.py
+          python -m py_compile engine_v10.py
+
+      - name: Test activation controls
+        run: |
+          python - <<'PY'
+          import os
+          import config
+          import activation
+
+          from unittest.mock import patch
+
+          activation.validate_base_config()
+
+          print("01 DEFAULT CONFIGURATION PASSED")
+
+          with patch.dict(os.environ, {}, clear=True):
+
+              assert activation.activation_requested() is False
+
+              try:
+                  activation.activate_paper_mode()
+              except RuntimeError:
+                  pass
+              else:
+                  raise AssertionError(
+                      "Unauthorized activation accepted."
+                  )
+
+          print("02 UNAUTHORIZED ACTIVATION BLOCKED")
+
+          with patch.dict(
+              os.environ,
+              {"DOGE_PAPER_ACTIVATION": "INVALID"}
+          ):
+
+              assert activation.activation_requested() is False
+
+          print("03 INVALID ACTIVATION BLOCKED")
+
+          with patch.dict(
+              os.environ,
+              {"DOGE_PAPER_ACTIVATION": "ENABLE_PAPER_ONLY"}
+          ):
+
+              assert activation.activation_requested() is True
+
+              with patch(
+                  "engine_safety.load_safety",
+                  return_value={
+                      "halted": True,
+                      "pending_event_id": None,
+                      "pending_event": None,
+                  }
+              ):
+
+                  try:
+                      activation.activate_paper_mode()
+                  except RuntimeError:
+                      pass
+                  else:
+                      raise AssertionError(
+                          "Safety lock bypassed."
+                      )
+
+          print("04 CLOUD SAFETY LOCK PASSED")
+
+          with patch.dict(
+              os.environ,
+              {"DOGE_PAPER_ACTIVATION": "ENABLE_PAPER_ONLY"}
+          ), patch(
+              "activation.verify_cloud_safety",
+              return_value=True
+          ):
+
+              try:
+
+                  activation.activate_paper_mode()
+
+                  assert config.ENGINE_ENABLED is True
+                  assert config.ENABLE_DATABASE_WRITES is True
+                  assert config.PAPER_TRADING is True
+                  assert config.LIVE_TRADING is False
+
+                  import runner
+                  import engine_v10
+
+                  runner.validate_runner_mode(True)
+                  engine_v10.validate_mode()
+
+                  from cloud_writer import validate_write_mode
+
+                  validate_write_mode(True)
+
+                  print("05 RUNTIME ACTIVATION PASSED")
+                  print("06 ENGINE COMPATIBILITY PASSED")
+
+              finally:
+
+                  activation.deactivate_paper_mode()
+
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("07 RUNTIME DEACTIVATION PASSED")
+
+          for invalid in (0, -1, 31):
+
+              try:
+                  activation.start_paper_runner(invalid)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError(
+                      "Invalid cycle count accepted."
+                  )
+
+          print("08 CYCLE LIMIT PASSED")
+
+          with patch.dict(
+              os.environ,
+              {"DOGE_PAPER_ACTIVATION": "ENABLE_PAPER_ONLY"}
+          ), patch(
+              "activation.verify_cloud_safety",
+              return_value=True
+          ), patch(
+              "runner.install_signal_handlers"
+          ), patch(
+              "runner.run_loop",
+              side_effect=RuntimeError("Test failure")
+          ):
+
+              try:
+                  activation.start_paper_runner(3)
+              except RuntimeError:
+                  pass
+              else:
+                  raise AssertionError(
+                      "Expected failure missing."
+                  )
+
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+          assert config.LIVE_TRADING is False
+
+          print("09 ERROR DEACTIVATION PASSED")
+
+          activation.validate_base_config()
+
+          print("ALL LOCAL ACTIVATION TESTS PASSED")
+          PY
+
+      - name: Verify actual cloud protection
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python - <<'PY'
+          import os
+          import config
+          import activation
+
+          from storage import (
+              load_state_exact,
+              load_signal_history,
+              load_last_engine_candle,
+          )
+
+          from engine_safety import load_safety
+
+          wallet_before = load_state_exact()
+          signals_before = load_signal_history(exact=True)
+          checkpoint_before = load_last_engine_candle()
+          safety_before = load_safety()
+
+          assert safety_before["halted"] is True
+          assert safety_before["halt_reason"] == "INITIAL_SETUP"
+          assert safety_before["pending_event_id"] is None
+
+          os.environ["DOGE_PAPER_ACTIVATION"] = (
+              "ENABLE_PAPER_ONLY"
+          )
+
+          try:
+
+              activation.activate_paper_mode()
+
+          except RuntimeError as error:
+
+              assert str(error) == (
+                  "Cloud safety lock is active."
+              )
+
+              print("10 ACTUAL CLOUD LOCK PASSED")
+
+          else:
+
+              raise AssertionError(
+                  "Cloud safety lock bypassed."
+              )
+
+          finally:
+
+              activation.deactivate_paper_mode()
+
+              os.environ.pop(
+                  "DOGE_PAPER_ACTIVATION",
+                  None
+              )
+
+          assert load_state_exact() == wallet_before
+
+          assert (
+              load_signal_history(exact=True)
+              == signals_before
+          )
+
+          assert (
+              load_last_engine_candle()
+              == checkpoint_before
+          )
+
+          assert load_safety() == safety_before
+
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+          assert config.LIVE_TRADING is False
+
+          print("11 CLOUD DATA PROTECTION PASSED")
+
+          print("=" * 45)
+          print("ALL 11 ACTIVATION TESTS PASSED")
+          print("DATABASE WRITES: NONE")
+          print("LIVE TRADING: DISABLED")
+          print("=" * 45)
+          PY
