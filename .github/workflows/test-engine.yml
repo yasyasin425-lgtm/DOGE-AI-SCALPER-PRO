@@ -8,21 +8,29 @@ permissions:
   contents: read
 
 jobs:
+
   test-engine:
+
     runs-on: ubuntu-latest
+
     timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests pandas numpy simplejson
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy simplejson
 
-      - name: Check Python files
+      - name: Validate Python syntax
         run: |
           python -m py_compile \
             config.py \
@@ -35,25 +43,35 @@ jobs:
             paper_engine_v3.py \
             learning.py \
             storage.py \
+            cloud_writer.py \
             engine.py \
             test_paper_engine.py \
             test_execution.py \
+            test_cloud_writer.py \
             test_precision.py
 
-      - name: Run 17 Paper Engine Tests
-        run: python -m unittest -v test_paper_engine
+      - name: Test paper engine
+        run: |
+          python -m unittest -v test_paper_engine
 
-      - name: Run 17 Execution Tests
-        run: python -m unittest -v test_execution
+      - name: Test market execution
+        run: |
+          python -m unittest -v test_execution
 
-      - name: Test Cloud Storage Precision
+      - name: Test cloud writer
+        run: |
+          python -m unittest -v test_cloud_writer
+
+      - name: Test cloud precision
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
-        run: python test_precision.py
+        run: |
+          python test_precision.py
 
-      - name: Test Cloud Engine V6
+      - name: Test cloud engine read only
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
-        run: python engine.py
+        run: |
+          python engine.py
