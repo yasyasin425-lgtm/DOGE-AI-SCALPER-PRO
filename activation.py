@@ -1,7 +1,8 @@
 
 """
 DOGE AI SCALPER PRO
-Safe Paper Activation V1.0
+Safe Paper Activation V2.0
+Shutdown Protection
 LIVE TRADING FORBIDDEN
 """
 
@@ -21,7 +22,7 @@ ACTIVATION_VALUE = "ENABLE_PAPER_ONLY"
 
 
 # ==========================================
-# 2. VALIDATE BASE CONFIGURATION
+# 2. BASE CONFIGURATION
 # ==========================================
 
 def validate_base_config():
@@ -52,7 +53,7 @@ def validate_base_config():
 
 
 # ==========================================
-# 3. CHECK ACTIVATION AUTHORIZATION
+# 3. ACTIVATION AUTHORIZATION
 # ==========================================
 
 def activation_requested():
@@ -70,7 +71,7 @@ def activation_requested():
 
 
 # ==========================================
-# 4. CHECK CLOUD SAFETY
+# 4. CLOUD SAFETY
 # ==========================================
 
 def verify_cloud_safety():
@@ -101,7 +102,7 @@ def verify_cloud_safety():
 
 
 # ==========================================
-# 5. TEMPORARY RUNTIME ACTIVATION
+# 5. RUNTIME ACTIVATION
 # ==========================================
 
 def activate_paper_mode():
@@ -120,13 +121,16 @@ def activate_paper_mode():
 
     config.ENABLE_DATABASE_WRITES = True
 
-    print("Runtime paper activation: ENABLED")
+    print(
+        "Runtime paper activation: ENABLED",
+        flush=True,
+    )
 
     print("Live trading: DISABLED")
 
 
 # ==========================================
-# 6. DEACTIVATE RUNTIME
+# 6. RUNTIME DEACTIVATION
 # ==========================================
 
 def deactivate_paper_mode():
@@ -135,16 +139,76 @@ def deactivate_paper_mode():
 
     config.ENABLE_DATABASE_WRITES = False
 
-    print("Runtime paper activation: DISABLED")
+    print(
+        "Runtime paper activation: DISABLED",
+        flush=True,
+    )
 
 
 # ==========================================
-# 7. SAFE RUNNER START
+# 7. RECOVER PENDING COMMIT
+# ==========================================
+
+def recover_startup():
+
+    validate_base_config()
+
+    if not activation_requested():
+
+        raise RuntimeError(
+            "Explicit activation required."
+        )
+
+    from engine_safety import (
+        load_safety,
+        recover_pending_event,
+    )
+
+    safety = load_safety()
+
+    if not safety["halted"]:
+
+        return
+
+    if safety.get("halt_reason") != "PENDING_COMMIT":
+
+        raise RuntimeError(
+            "Cloud safety lock is active."
+        )
+
+    try:
+
+        config.ENGINE_ENABLED = True
+
+        config.ENABLE_DATABASE_WRITES = True
+
+        result = recover_pending_event(
+            enable_write=True
+        )
+
+        if result.get("status") not in {
+            "PENDING_COMMIT_RECOVERED",
+            "ENGINE_READY",
+        }:
+
+            raise RuntimeError(
+                "Pending recovery failed."
+            )
+
+        print("Startup recovery: PASSED")
+
+    finally:
+
+        deactivate_paper_mode()
+
+
+# ==========================================
+# 8. PROTECTED RUNNER
 # ==========================================
 
 def start_paper_runner(max_cycles=3):
 
-    if not isinstance(max_cycles, int):
+    if type(max_cycles) is not int:
 
         raise ValueError(
             "Invalid cycle count."
@@ -158,15 +222,21 @@ def start_paper_runner(max_cycles=3):
 
     try:
 
-        activate_paper_mode()
+        recover_startup()
 
-        # Import after runtime activation.
+        activate_paper_mode()
 
         import runner
 
+        from shutdown_guard import (
+            drain_open_position,
+        )
+
+        runner.STOP_EVENT.clear()
+
         runner.install_signal_handlers()
 
-        return runner.run_loop(
+        result = runner.run_loop(
 
             enable_write=True,
 
@@ -174,13 +244,69 @@ def start_paper_runner(max_cycles=3):
 
         )
 
+        if result.get("status") != "STOPPED":
+
+            raise RuntimeError(
+                "Unexpected runner status."
+            )
+
+        print("Normal runner stop confirmed")
+
+        print("Starting shutdown protection")
+
+        shutdown_result = drain_open_position(
+
+            enable_write=True,
+
+            max_seconds=420,
+
+        )
+
+        if shutdown_result.get("status") != "SAFE_SHUTDOWN":
+
+            raise RuntimeError(
+                "Shutdown protection failed."
+            )
+
+        if shutdown_result.get("position_open") is not False:
+
+            raise RuntimeError(
+                "Position remains open."
+            )
+
+        print("PROTECTED SHUTDOWN PASSED")
+
+        return {
+
+            **result,
+
+            "shutdown_status": "SAFE_SHUTDOWN",
+
+            "position_open": False,
+
+        }
+
+    except Exception:
+
+        print(
+            "WARNING: RUNNER INTERRUPTED",
+            flush=True,
+        )
+
+        print(
+            "Manual safety verification required.",
+            flush=True,
+        )
+
+        raise
+
     finally:
 
         deactivate_paper_mode()
 
 
 # ==========================================
-# 8. READ-ONLY ACTIVATION CHECK
+# 9. READ-ONLY CHECK
 # ==========================================
 
 def check_activation():
@@ -191,7 +317,7 @@ def check_activation():
 
     safety = load_safety()
 
-    print("PAPER ACTIVATION V1.0")
+    print("PAPER ACTIVATION V2.0")
 
     print("Paper trading: ENABLED")
 
@@ -200,6 +326,8 @@ def check_activation():
     print("Default engine: DISABLED")
 
     print("Default database writes: DISABLED")
+
+    print("Shutdown protection: AVAILABLE")
 
     print(
         "Activation requested:",
@@ -217,7 +345,7 @@ def check_activation():
 
 
 # ==========================================
-# 9. COMMAND LINE INTERFACE
+# 10. COMMAND LINE
 # ==========================================
 
 def main():
