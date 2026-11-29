@@ -1,0 +1,135 @@
+
+name: Test Engine V9
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-engine-v9-test
+  cancel-in-progress: false
+
+jobs:
+
+  test-engine-v9:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy simplejson
+
+      - name: Check engine files
+        run: |
+          python -m py_compile engine_v9.py
+          python -m py_compile engine_v8.py
+          python -m py_compile engine_v7.py
+          python -m py_compile engine_safety.py
+          python -m py_compile commit_recovery.py
+          python -m py_compile cloud_writer.py
+
+      - name: Verify safety configuration
+        run: |
+          python - <<'PY'
+          import config
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("SAFETY CONFIGURATION PASSED")
+          PY
+
+      - name: Run regression tests
+        run: |
+          python -m unittest \
+            test_paper_engine \
+            test_execution \
+            test_cloud_writer \
+            test_commit_recovery \
+            test_engine_safety -v
+
+      - name: Test Engine V9
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python - <<'PY'
+          from storage import (
+              load_state_exact,
+              load_signal_history,
+              load_last_engine_candle,
+          )
+
+          from engine_safety import load_safety
+
+          from engine_v9 import main
+
+          before_state = load_state_exact()
+
+          before_signals = load_signal_history(
+              exact=True
+          )
+
+          before_checkpoint = load_last_engine_candle()
+
+          before_safety = load_safety()
+
+          assert before_safety["halted"] is True
+
+          assert (
+              before_safety["halt_reason"]
+              == "INITIAL_SETUP"
+          )
+
+          assert (
+              before_safety["pending_event_id"]
+              is None
+          )
+
+          assert (
+              before_safety["pending_event"]
+              is None
+          )
+
+          result = main(enable_write=False)
+
+          assert result["status"] == "DRY_RUN"
+          assert result["saved"] is False
+
+          assert load_state_exact() == before_state
+
+          assert (
+              load_signal_history(exact=True)
+              == before_signals
+          )
+
+          assert (
+              load_last_engine_candle()
+              == before_checkpoint
+          )
+
+          assert load_safety() == before_safety
+
+          print("WALLET PROTECTION PASSED")
+          print("SIGNAL PROTECTION PASSED")
+          print("CHECKPOINT PROTECTION PASSED")
+          print("PERSISTENT LOCK PROTECTION PASSED")
+          print("ENGINE V9 ALL CHECKS PASSED")
+          PY
