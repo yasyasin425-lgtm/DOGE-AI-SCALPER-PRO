@@ -1,0 +1,204 @@
+
+name: Test Continuous Runner
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-runner-test
+  cancel-in-progress: false
+
+jobs:
+
+  test-runner:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy simplejson
+
+      - name: Compile runner
+        run: |
+          python -m py_compile runner.py
+          python -m py_compile engine_v10.py
+
+      - name: Verify safety settings
+        run: |
+          python - <<'PY'
+          import config
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("SAFETY SETTINGS PASSED")
+          PY
+
+      - name: Test runner controls
+        run: |
+          python - <<'PY'
+          import runner
+          from unittest.mock import patch
+
+          assert runner.get_cycle_interval(
+              {"position": None}
+          ) == 60
+
+          print("ENTRY INTERVAL PASSED")
+
+          assert runner.get_cycle_interval(
+              {"position": {"test": True}}
+          ) == 5
+
+          print("EXIT INTERVAL PASSED")
+
+          runner.validate_runner_mode(False)
+
+          print("DRY RUN MODE PASSED")
+
+          try:
+              runner.validate_runner_mode(True)
+          except RuntimeError:
+              print("WRITE PROTECTION PASSED")
+          else:
+              raise AssertionError(
+                  "Unsafe write mode accepted."
+              )
+
+          runner.STOP_EVENT.clear()
+
+          runner.request_shutdown()
+
+          assert runner.STOP_EVENT.is_set()
+
+          runner.STOP_EVENT.clear()
+
+          print("SHUTDOWN CONTROL PASSED")
+
+          with patch(
+              "runner.verify_runner_safety"
+          ), patch(
+              "runner.run_engine",
+              return_value={
+                  "status": "DRY_RUN"
+              }
+          ) as engine, patch(
+              "runner.load_state_exact",
+              return_value={"position": None}
+          ), patch.object(
+              runner.STOP_EVENT,
+              "wait",
+              return_value=False
+          ):
+
+              result = runner.run_loop(
+                  enable_write=False,
+                  max_cycles=3,
+              )
+
+              assert engine.call_count == 3
+              assert result["completed_cycles"] == 3
+              assert result["status"] == "STOPPED"
+
+          print("MOCKED LOOP TEST PASSED")
+          PY
+
+      - name: Test continuous cloud operation
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python -u - <<'PY'
+          from storage import (
+              load_state_exact,
+              load_signal_history,
+              load_last_engine_candle,
+              request_db,
+          )
+
+          from engine_safety import load_safety
+
+          import runner
+
+          def cloud_snapshot():
+
+              return {
+                  "wallet": load_state_exact(),
+                  "signals": load_signal_history(
+                      exact=True
+                  ),
+                  "checkpoint": load_last_engine_candle(),
+                  "safety": load_safety(),
+                  "events": request_db(
+                      method="GET",
+                      table="engine_events",
+                      params={
+                          "select": "event_id",
+                          "limit": 1,
+                      },
+                      exact=True,
+                  ),
+              }
+
+          before = cloud_snapshot()
+
+          assert before["safety"]["halted"] is True
+          assert before["safety"]["halt_reason"] == "INITIAL_SETUP"
+          assert before["safety"]["pending_event_id"] is None
+          assert before["events"] == []
+
+          print("INITIAL SAFETY VERIFIED")
+
+          runner.install_signal_handlers()
+
+          result = runner.run_loop(
+              enable_write=False,
+              max_cycles=3,
+          )
+
+          assert result["status"] == "STOPPED"
+          assert result["completed_cycles"] == 3
+          assert result["live_trading"] is False
+
+          after = cloud_snapshot()
+
+          assert after["wallet"] == before["wallet"]
+          print("WALLET UNCHANGED")
+
+          assert after["signals"] == before["signals"]
+          print("SIGNALS UNCHANGED")
+
+          assert after["checkpoint"] == before["checkpoint"]
+          print("CHECKPOINT UNCHANGED")
+
+          assert after["safety"] == before["safety"]
+          print("SAFETY LOCK UNCHANGED")
+
+          assert after["events"] == before["events"]
+          print("NO NEW EVENTS")
+
+          print("=" * 45)
+          print("ALL CONTINUOUS RUNNER TESTS PASSED")
+          print("COMPLETED CYCLES: 3")
+          print("DATABASE WRITES: NONE")
+          print("LIVE TRADING: DISABLED")
+          print("=" * 45)
+          PY
