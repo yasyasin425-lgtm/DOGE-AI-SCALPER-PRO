@@ -50,7 +50,8 @@ jobs:
             test_execution.py \
             test_cloud_writer.py \
             test_precision.py \
-            test_cloud_api.py
+            test_cloud_api.py \
+            test_safe_commit.py
 
       - name: Verify safety settings
         run: |
@@ -104,3 +105,10 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
         run: |
           python test_cloud_api.py
+
+      - name: Test Safe Cloud Commit
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python test_safe_commit.py
