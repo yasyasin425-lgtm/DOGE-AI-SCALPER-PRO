@@ -1,0 +1,178 @@
+
+name: Test Optimized Storage
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  test-storage-fast:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy simplejson
+
+      - name: Check Python files
+        run: |
+          python -m py_compile storage.py
+          python -m py_compile storage_fast.py
+
+      - name: Verify safety settings
+        run: |
+          python - <<'PY'
+          import config
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("SAFETY SETTINGS PASSED")
+          PY
+
+      - name: Test optimized storage
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python storage_fast.py
+
+      - name: Verify optimized queries
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python - <<'PY'
+          from storage import (
+              load_state_exact,
+              load_signal_history,
+              load_last_engine_candle,
+          )
+
+          from storage_fast import (
+              signal_exists,
+              load_recent_signals,
+              load_safety_status,
+              load_engine_context,
+          )
+
+          from engine_safety import load_safety
+
+          before_wallet = load_state_exact()
+          before_signals = load_signal_history(exact=True)
+          before_checkpoint = load_last_engine_candle()
+          before_safety = load_safety()
+
+          # Test 01
+          context = load_engine_context()
+
+          assert context["wallet"] == before_wallet
+
+          print("01 Wallet loading: PASSED")
+
+          # Test 02
+          status = load_safety_status()
+
+          assert status["halted"] is True
+          assert status["halt_reason"] == "INITIAL_SETUP"
+          assert status["pending_event_id"] is None
+
+          print("02 Safety status: PASSED")
+
+          # Test 03
+          recent = load_recent_signals(limit=5)
+
+          assert len(recent) <= 5
+          assert recent == before_signals[-5:]
+
+          print("03 Limited signal query: PASSED")
+
+          # Test 04
+          assert recent
+
+          for signal in recent:
+              assert signal_exists(signal["candle_time"])
+
+          print("04 Existing signal lookup: PASSED")
+
+          # Test 05
+          assert signal_exists(1) is False
+
+          print("05 Missing signal lookup: PASSED")
+
+          # Test 06
+          for invalid in (0, -1, 501):
+
+              try:
+                  load_recent_signals(invalid)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError(
+                      "Invalid limit accepted."
+                  )
+
+          print("06 Query limit protection: PASSED")
+
+          # Test 07
+          if before_wallet.get("position") is None:
+
+              assert context["cycle_type"] == "ENTRY_ANALYSIS"
+
+              assert (
+                  context["checkpoint"]
+                  == before_checkpoint
+              )
+
+          else:
+
+              assert context["cycle_type"] == "EXIT_MONITOR"
+              assert context["checkpoint"] is None
+
+          print("07 Engine context: PASSED")
+
+          # Test 08
+          assert load_state_exact() == before_wallet
+
+          print("08 Wallet unchanged: PASSED")
+
+          # Test 09
+          assert (
+              load_signal_history(exact=True)
+              == before_signals
+          )
+
+          print("09 Signal history unchanged: PASSED")
+
+          # Test 10
+          assert (
+              load_last_engine_candle()
+              == before_checkpoint
+          )
+
+          assert load_safety() == before_safety
+
+          print("10 Safety and checkpoint unchanged: PASSED")
+
+          print("ALL 10 OPTIMIZED STORAGE TESTS PASSED")
+          print("DATABASE WRITES: NONE")
+          print("LIVE TRADING: DISABLED")
+          PY
