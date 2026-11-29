@@ -1,0 +1,83 @@
+
+name: Test Persistent Engine Safety
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  test-safety:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy simplejson
+
+      - name: Check Python files
+        run: |
+          python -m py_compile engine_safety.py
+          python -m py_compile test_engine_safety.py
+          python -m py_compile commit_recovery.py
+          python -m py_compile cloud_writer.py
+
+      - name: Verify safety settings
+        run: |
+          python - <<'PY'
+          import config
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("SAFETY SETTINGS PASSED")
+          PY
+
+      - name: Run 15 safety tests
+        run: |
+          python -m unittest test_engine_safety -v
+
+      - name: Inspect cloud safety lock
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python engine_safety.py
+
+      - name: Verify persistent lock
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python - <<'PY'
+          from engine_safety import load_safety
+
+          state = load_safety()
+
+          assert state["halted"] is True
+          assert state["halt_reason"] == "INITIAL_SETUP"
+          assert state["pending_event_id"] is None
+          assert state["pending_event"] is None
+
+          print("PERSISTENT LOCK VERIFIED")
+          print("DATABASE WRITES DISABLED")
+          print("LIVE TRADING DISABLED")
+          print("ALL SAFETY CHECKS PASSED")
+          PY
