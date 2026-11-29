@@ -1,0 +1,64 @@
+
+name: Test Cloud Engine V8
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  test-engine-v8:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy simplejson
+
+      - name: Validate Python syntax
+        run: |
+          python -m py_compile \
+            engine_v8.py \
+            engine_v7.py \
+            commit_recovery.py \
+            cloud_writer.py \
+            test_commit_recovery.py
+
+      - name: Verify safety settings
+        run: |
+          python - <<'PY'
+          import config
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("SAFETY SETTINGS PASSED")
+          PY
+
+      - name: Test Commit Recovery
+        run: |
+          python -m unittest -v test_commit_recovery
+
+      - name: Test Cloud Engine V8
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL_V2 }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_V2 }}
+        run: |
+          python engine_v8.py
