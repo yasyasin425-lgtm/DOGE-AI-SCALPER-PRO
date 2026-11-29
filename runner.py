@@ -299,10 +299,7 @@ def run_loop(
 
             consecutive_errors += 1
 
-            log(
-                "Cycle error: "
-                + type(error).__name__
-            )
+            log(f"Cycle error: {type(error).__name__} | HTTP status: {getattr(getattr(error, 'response', None), 'status_code', None)}")
 
             # Never automatically retry writes
             # after an unexpected failure.
