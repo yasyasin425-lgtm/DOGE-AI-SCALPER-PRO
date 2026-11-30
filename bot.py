@@ -1116,3 +1116,16 @@ def reset_state():
     raise RuntimeError(
         "إعادة ضبط المحفظة معطلة أثناء نقل البيانات."
     )
+# ==========================================
+# PERSISTENT MARKET SAFETY
+# LEGACY MARKET ACCESS DISABLED
+# ==========================================
+
+def fetch_market(interval="1m", limit=300):
+
+    from market_connection import MarketCooldownError
+
+    raise MarketCooldownError(
+        "Legacy market access disabled. "
+        "Cloud engine is the market data authority."
+    )
