@@ -1,6 +1,7 @@
 """
 DOGE AI SCALPER PRO
-Render Server V1.0
+Render Server V1.1
+Protected Startup
 READ-ONLY TEST MODE
 """
 
@@ -22,10 +23,11 @@ STATUS_LOCK = threading.Lock()
 
 STATUS = {
     "service": "DOGE AI SCALPER PRO",
-    "version": "1.0",
+    "version": "1.1",
     "mode": "DRY_RUN",
     "live_trading": False,
     "database_writes": False,
+    "server_status": "ONLINE",
     "engine_status": "STARTING",
 }
 
@@ -49,24 +51,37 @@ def validate_safety():
         raise RuntimeError("Database writes blocked.")
 
 
+def startup_authorized():
+
+    return (
+        os.environ.get(
+            "DOGE_MARKET_START",
+            "DISABLED",
+        )
+        == "ALLOW_DRY_RUN"
+    )
+
+
 # ==========================================
-# 2. STATUS
+# 2. STATUS MANAGEMENT
 # ==========================================
 
 def update_status(value):
 
     with STATUS_LOCK:
+
         STATUS["engine_status"] = value
 
 
 def get_status():
 
     with STATUS_LOCK:
+
         return dict(STATUS)
 
 
 # ==========================================
-# 3. ENGINE WORKER
+# 3. PROTECTED ENGINE WORKER
 # ==========================================
 
 def engine_worker():
@@ -74,6 +89,22 @@ def engine_worker():
     try:
 
         validate_safety()
+
+        if not startup_authorized():
+
+            update_status("SAFE_STOP")
+
+            print(
+                "MARKET STARTUP DISABLED",
+                flush=True,
+            )
+
+            print(
+                "Manual authorization required.",
+                flush=True,
+            )
+
+            return
 
         from runner import run_loop
 
@@ -94,12 +125,41 @@ def engine_worker():
             max_cycles=None,
         )
 
-        update_status("STOPPED")
-
-        print(
-            "ENGINE STOPPED",
-            flush=True,
+        result_status = result.get(
+            "status"
         )
+
+        if result_status == "MARKET_BLOCKED":
+
+            update_status("MARKET_BLOCKED")
+
+            print(
+                "BINANCE CONNECTION BLOCKED",
+                flush=True,
+            )
+
+            print(
+                "Automatic engine restart disabled.",
+                flush=True,
+            )
+
+        elif result_status == "STOPPED":
+
+            update_status("SAFE_STOP")
+
+            print(
+                "ENGINE STOPPED SAFELY",
+                flush=True,
+            )
+
+        else:
+
+            update_status("ERROR")
+
+            print(
+                "Unexpected runner status.",
+                flush=True,
+            )
 
     except Exception as error:
 
@@ -111,9 +171,14 @@ def engine_worker():
             flush=True,
         )
 
+        print(
+            "Automatic engine retry disabled.",
+            flush=True,
+        )
+
 
 # ==========================================
-# 4. HTTP SERVER
+# 4. HTTP HEALTH SERVER
 # ==========================================
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -128,17 +193,14 @@ class HealthHandler(BaseHTTPRequestHandler):
 
         status = get_status()
 
-        healthy = (
-            status["engine_status"] == "RUNNING"
-        )
-
         body = json.dumps(
             status
         ).encode("utf-8")
 
-        self.send_response(
-            200 if healthy else 503
-        )
+        # HTTP server health is independent
+        # from trading engine availability.
+
+        self.send_response(200)
 
         self.send_header(
             "Content-Type",
