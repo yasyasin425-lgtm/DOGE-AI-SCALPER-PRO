@@ -1,8 +1,7 @@
-
 """
 DOGE AI SCALPER PRO
-Cloud Engine V6
-Integrated Execution Engine
+Cloud Engine V6.1
+Protected Execution Engine
 DRY RUN - PAPER TRADING ONLY
 """
 
@@ -10,6 +9,10 @@ import simplejson
 
 from copy import deepcopy
 from decimal import Decimal
+
+from market_connection import (
+    MarketCooldownError,
+)
 
 from config import (
     PAPER_TRADING,
@@ -134,7 +137,7 @@ def validate_precision(state):
 
 
 # =====================================
-# ENTRY EXECUTION
+# PROTECTED ENTRY EXECUTION
 # =====================================
 
 def prepare_execution(state, snapshot):
@@ -163,7 +166,44 @@ def prepare_execution(state, snapshot):
             quote,
         )
 
+    except MarketCooldownError:
+
+        print(
+            "MARKET CONNECTION BLOCKED",
+            flush=True,
+        )
+
+        print(
+            "Entry cycle stopped for safety.",
+            flush=True,
+        )
+
+        raise
+
     except Exception as error:
+
+        response = getattr(
+            error,
+            "response",
+            None,
+        )
+
+        http_status = getattr(
+            response,
+            "status_code",
+            None,
+        )
+
+        if http_status in (418, 429):
+
+            print(
+                "Market rate limit detected.",
+                flush=True,
+            )
+
+            raise MarketCooldownError(
+                "Market requests suspended."
+            ) from error
 
         execution = {
             "allowed": False,
@@ -173,6 +213,7 @@ def prepare_execution(state, snapshot):
         print(
             "Execution protection:",
             type(error).__name__,
+            flush=True,
         )
 
     prepared["execution"] = execution
@@ -291,9 +332,10 @@ def verify_cloud(
 def main():
 
     print("DOGE AI SCALPER PRO")
-    print("Cloud Engine V6")
+    print("Cloud Engine V6.1")
     print("MODE: DRY RUN")
     print("PRECISION: DECIMAL")
+    print("MARKET PROTECTION: ENABLED")
 
     validate_safety()
 
@@ -429,7 +471,7 @@ def main():
 
     print("Database writes: DISABLED")
     print("Live trading: DISABLED")
-    print("Cloud Engine V6: SUCCESS")
+    print("Cloud Engine V6.1: SUCCESS")
 
 
 if __name__ == "__main__":
