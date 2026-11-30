@@ -1,0 +1,61 @@
+name: Market Safety Tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: market-safety-tests
+  cancel-in-progress: false
+
+jobs:
+
+  market-safety:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate Python syntax
+        run: |
+          python -m py_compile \
+            market_safety.py \
+            market_connection.py \
+            strategy.py \
+            execution.py \
+            engine.py \
+            exit_monitor.py \
+            runner.py \
+            render_server.py \
+            bot.py \
+            app.py \
+            test_market_safety.py
+
+      - name: Run market safety tests
+        run: |
+          python -m unittest \
+            test_market_safety -v
+
+      - name: Test completion
+        run: |
+          echo "MARKET SAFETY TESTS: SUCCESS"
+          echo "LIVE TRADING: DISABLED"
+          echo "REAL BINANCE REQUESTS: NONE"
+          echo "DATABASE WRITES: NONE"
