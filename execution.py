@@ -1,16 +1,17 @@
-
 """
 DOGE AI SCALPER PRO
-Execution Engine V1
+Execution Engine V1.1
+Protected Market Connection
 Market Price Validation
 PAPER TRADING ONLY
 """
 
-import requests
 import time
 
 from decimal import Decimal
 from datetime import datetime, timezone
+
+from market_connection import market_get
 
 from config import (
     SYMBOL,
@@ -22,10 +23,9 @@ from config import (
 from money import decimal_value
 
 
-TICKER_URL = (
-    "https://data-api.binance.vision"
-    "/api/v3/ticker/bookTicker"
-)
+# =====================================
+# EXECUTION SETTINGS
+# =====================================
 
 MAX_REQUEST_SECONDS = 5
 
@@ -33,6 +33,10 @@ MAX_SPREAD_FRACTION = Decimal("0.001")
 
 MAX_PRICE_DEVIATION = Decimal("0.002")
 
+
+# =====================================
+# PROTECTED MARKET PRICE
+# =====================================
 
 def fetch_execution_price():
 
@@ -44,13 +48,11 @@ def fetch_execution_price():
 
     started = time.monotonic()
 
-    response = requests.get(
-        TICKER_URL,
+    data = market_get(
+        "/api/v3/ticker/bookTicker",
         params={"symbol": SYMBOL},
         timeout=MAX_REQUEST_SECONDS,
     )
-
-    response.raise_for_status()
 
     elapsed = time.monotonic() - started
 
@@ -60,7 +62,11 @@ def fetch_execution_price():
             "Market response too slow."
         )
 
-    data = response.json()
+    if not isinstance(data, dict):
+
+        raise RuntimeError(
+            "Invalid market response."
+        )
 
     if data.get("symbol") != SYMBOL:
 
@@ -95,6 +101,10 @@ def fetch_execution_price():
         "response_seconds": elapsed,
     }
 
+
+# =====================================
+# ENTRY VALIDATION
+# =====================================
 
 def validate_entry(snapshot, quote):
 
