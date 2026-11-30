@@ -1,8 +1,7 @@
-
 """
 DOGE AI SCALPER PRO
-Exit Monitor V1
-Market Exit Validation
+Exit Monitor V1.1
+Protected Market Exit Validation
 PAPER TRADING ONLY
 """
 
@@ -20,6 +19,10 @@ from money import (
 )
 
 from execution import fetch_execution_price
+
+from market_connection import (
+    MarketCooldownError,
+)
 
 
 MAX_QUOTE_AGE_MS = 5000
@@ -172,7 +175,7 @@ def evaluate_exit(
 
 
 # =====================================
-# LIVE MARKET MONITOR
+# PROTECTED MARKET MONITOR
 # =====================================
 
 def monitor_position(position):
@@ -190,7 +193,55 @@ def monitor_position(position):
 
         quote = fetch_execution_price()
 
-    except Exception:
+    except MarketCooldownError:
+
+        print(
+            "MARKET CONNECTION BLOCKED",
+            flush=True,
+        )
+
+        print(
+            "Exit monitoring suspended.",
+            flush=True,
+        )
+
+        print(
+            "Open position preserved.",
+            flush=True,
+        )
+
+        raise
+
+    except Exception as error:
+
+        response = getattr(
+            error,
+            "response",
+            None,
+        )
+
+        http_status = getattr(
+            response,
+            "status_code",
+            None,
+        )
+
+        if http_status in (418, 429):
+
+            print(
+                "Market rate limit detected.",
+                flush=True,
+            )
+
+            raise MarketCooldownError(
+                "Exit market requests suspended."
+            ) from error
+
+        print(
+            "Exit quote unavailable:",
+            type(error).__name__,
+            flush=True,
+        )
 
         return {
             "action": "HOLD",
