@@ -1,19 +1,19 @@
-
 """
 DOGE AI SCALPER PRO
-Trading Strategy V1
+Trading Strategy V1.1
+Protected Market Connection
 PAPER TRADING ONLY
 """
 
 import math
 import time
-import requests
 import pandas as pd
 import numpy as np
 
+from market_connection import market_get
+
 from config import (
     SYMBOL,
-    MARKET_URL,
     ENTRY_INTERVAL,
     TREND_INTERVAL,
     CANDLE_LIMIT,
@@ -39,8 +39,8 @@ from config import (
 
 def fetch_candles(interval):
 
-    response = requests.get(
-        MARKET_URL,
+    raw = market_get(
+        "/api/v3/klines",
         params={
             "symbol": SYMBOL,
             "interval": interval,
@@ -48,10 +48,6 @@ def fetch_candles(interval):
         },
         timeout=20,
     )
-
-    response.raise_for_status()
-
-    raw = response.json()
 
     if not isinstance(raw, list) or not raw:
         raise RuntimeError("Invalid market data.")
@@ -264,8 +260,6 @@ def analyze_market():
 
     candle_time = int(a["close_time"])
 
-    # Avoid using future trend data
-
     available_trend = df5[
         df5["close_time"] <= candle_time
     ]
@@ -401,7 +395,8 @@ def main():
     snapshot, candles = analyze_market()
 
     print("DOGE AI SCALPER PRO")
-    print("Strategy V1")
+    print("Strategy V1.1")
+    print("Protected market connection")
     print("Market:", SYMBOL)
     print("Price:", snapshot["price"])
     print("RSI:", round(snapshot["rsi"], 2))
@@ -410,7 +405,7 @@ def main():
     print("Score:", snapshot["score"], "/ 5")
     print("Closed candles:", len(candles))
     print("Database writes: DISABLED")
-    print("Strategy V1: SUCCESS")
+    print("Strategy V1.1: SUCCESS")
 
 
 if __name__ == "__main__":
