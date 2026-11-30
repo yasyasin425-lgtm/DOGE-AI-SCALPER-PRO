@@ -1,7 +1,7 @@
-
 """
 DOGE AI SCALPER PRO
-Continuous Runner V1.0
+Continuous Runner V1.1
+Protected Market Connection
 PAPER TRADING ONLY
 """
 
@@ -19,6 +19,11 @@ from engine_v10 import main as run_engine
 from storage import load_state_exact
 
 from storage_fast import load_safety_status
+
+from market_connection import (
+    MarketCooldownError,
+    connection_status,
+)
 
 
 # ==========================================
@@ -166,7 +171,49 @@ def verify_runner_safety(enable_write=False):
 
 
 # ==========================================
-# 7. CONTINUOUS ENGINE LOOP
+# 7. MARKET CONNECTION PROTECTION
+# ==========================================
+
+def verify_market_connection():
+
+    status = connection_status()
+
+    if status["blocked"]:
+
+        raise MarketCooldownError(
+            "Market connection blocked."
+        )
+
+    return status
+
+
+def handle_market_cooldown():
+
+    status = connection_status()
+
+    remaining = status.get(
+        "remaining_seconds",
+        0,
+    )
+
+    log("MARKET CONNECTION BLOCKED")
+
+    log("Binance requests suspended.")
+
+    log(
+        f"Remaining cooldown: "
+        f"{remaining} seconds."
+    )
+
+    log("Automatic retry disabled.")
+
+    log("Manual verification required.")
+
+    STOP_EVENT.set()
+
+
+# ==========================================
+# 8. CONTINUOUS ENGINE LOOP
 # ==========================================
 
 def run_loop(
@@ -191,11 +238,15 @@ def run_loop(
 
     consecutive_errors = 0
 
+    final_status = "STOPPED"
+
     log("=" * 45)
 
     log("DOGE AI SCALPER PRO")
 
-    log("CONTINUOUS RUNNER V1.0")
+    log("CONTINUOUS RUNNER V1.1")
+
+    log("Market protection: ENABLED")
 
     log("Live trading: DISABLED")
 
@@ -217,6 +268,8 @@ def run_loop(
                 enable_write
             )
 
+            verify_market_connection()
+
             verify_runner_safety(
                 enable_write
             )
@@ -224,6 +277,8 @@ def run_loop(
             result = run_engine(
                 enable_write=enable_write
             )
+
+            verify_market_connection()
 
             status = result.get(
                 "status"
@@ -295,14 +350,56 @@ def run_loop(
 
             STOP_EVENT.wait(delay)
 
+        except MarketCooldownError:
+
+            final_status = "MARKET_BLOCKED"
+
+            handle_market_cooldown()
+
+            if enable_write:
+
+                raise
+
+            break
+
         except Exception as error:
 
+            response = getattr(
+                error,
+                "response",
+                None,
+            )
+
+            http_status = getattr(
+                response,
+                "status_code",
+                None,
+            )
+
+            log(
+                f"Cycle error: "
+                f"{type(error).__name__} "
+                f"| HTTP status: {http_status}"
+            )
+
+            market_status = connection_status()
+
+            if (
+                http_status in (418, 429)
+                or market_status["blocked"]
+            ):
+
+                final_status = "MARKET_BLOCKED"
+
+                handle_market_cooldown()
+
+                if enable_write:
+
+                    raise
+
+                break
+
             consecutive_errors += 1
-
-            log(f"Cycle error: {type(error).__name__} | HTTP status: {getattr(getattr(error, 'response', None), 'status_code', None)}")
-
-            # Never automatically retry writes
-            # after an unexpected failure.
 
             if enable_write:
 
@@ -333,11 +430,13 @@ def run_loop(
                 ERROR_RETRY_SECONDS
             )
 
-    log("Runner stopped safely.")
+    log(
+        f"Runner status: {final_status}"
+    )
 
     return {
 
-        "status": "STOPPED",
+        "status": final_status,
 
         "completed_cycles": completed_cycles,
 
@@ -347,7 +446,7 @@ def run_loop(
 
 
 # ==========================================
-# 8. COMMAND LINE INTERFACE
+# 9. COMMAND LINE INTERFACE
 # ==========================================
 
 def main():
@@ -390,13 +489,19 @@ def main():
 
     )
 
-    return run_loop(
+    result = run_loop(
 
         enable_write=False,
 
         max_cycles=max_cycles,
 
     )
+
+    if result["status"] == "MARKET_BLOCKED":
+
+        raise SystemExit(2)
+
+    return result
 
 
 if __name__ == "__main__":
