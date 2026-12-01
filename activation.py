@@ -1,7 +1,7 @@
-
 """
 DOGE AI SCALPER PRO
-Safe Paper Activation V2.0
+Safe Paper Activation V2.1
+Market Safety Integration
 Shutdown Protection
 LIVE TRADING FORBIDDEN
 """
@@ -11,10 +11,17 @@ import argparse
 
 import config
 
+from market_connection import (
+    MarketCooldownError,
+    connection_status,
+)
+
 
 # ==========================================
 # 1. ACTIVATION SETTINGS
 # ==========================================
+
+VERSION = "2.1"
 
 ACTIVATION_VARIABLE = "DOGE_PAPER_ACTIVATION"
 
@@ -59,19 +66,83 @@ def validate_base_config():
 def activation_requested():
 
     return (
-
         os.environ.get(
             ACTIVATION_VARIABLE,
             ""
         )
-
         == ACTIVATION_VALUE
-
     )
 
 
 # ==========================================
-# 4. CLOUD SAFETY
+# 4. MARKET SAFETY
+# ==========================================
+
+def verify_market_safety():
+
+    try:
+
+        status = connection_status()
+
+    except Exception as error:
+
+        raise MarketCooldownError(
+            "Market safety status unavailable."
+        ) from error
+
+    if not isinstance(status, dict):
+
+        raise MarketCooldownError(
+            "Invalid market safety status."
+        )
+
+    if status.get("provider") != "Binance":
+
+        raise MarketCooldownError(
+            "Unexpected market provider."
+        )
+
+    if status.get("persistent_safety") is not True:
+
+        raise MarketCooldownError(
+            "Persistent market safety unavailable."
+        )
+
+    if status.get("blocked") is not False:
+
+        raise MarketCooldownError(
+            "Persistent market lock active."
+        )
+
+    if status.get("local_halt") is not False:
+
+        raise MarketCooldownError(
+            "Local market halt active."
+        )
+
+    remaining = status.get(
+        "remaining_seconds"
+    )
+
+    if (
+        type(remaining) is not int
+        or remaining != 0
+    ):
+
+        raise MarketCooldownError(
+            "Market cooldown active or uncertain."
+        )
+
+    print(
+        "MARKET SAFETY VERIFIED",
+        flush=True,
+    )
+
+    return True
+
+
+# ==========================================
+# 5. CLOUD SAFETY
 # ==========================================
 
 def verify_cloud_safety():
@@ -80,10 +151,28 @@ def verify_cloud_safety():
 
     safety = load_safety()
 
-    if safety["halted"]:
+    if not isinstance(safety, dict):
+
+        raise RuntimeError(
+            "Invalid cloud safety status."
+        )
+
+    if safety.get("halted") is not False:
 
         raise RuntimeError(
             "Cloud safety lock is active."
+        )
+
+    if "pending_event_id" not in safety:
+
+        raise RuntimeError(
+            "Pending event status unavailable."
+        )
+
+    if "pending_event" not in safety:
+
+        raise RuntimeError(
+            "Pending commit status unavailable."
         )
 
     if safety.get("pending_event_id") is not None:
@@ -98,11 +187,16 @@ def verify_cloud_safety():
             "Pending commit detected."
         )
 
+    print(
+        "CLOUD SAFETY VERIFIED",
+        flush=True,
+    )
+
     return True
 
 
 # ==========================================
-# 5. RUNTIME ACTIVATION
+# 6. RUNTIME ACTIVATION
 # ==========================================
 
 def activate_paper_mode():
@@ -115,7 +209,14 @@ def activate_paper_mode():
             "Explicit activation required."
         )
 
+    # Market safety must be verified before
+    # enabling engine or database writes.
+
+    verify_market_safety()
+
     verify_cloud_safety()
+
+    verify_market_safety()
 
     config.ENGINE_ENABLED = True
 
@@ -126,11 +227,19 @@ def activate_paper_mode():
         flush=True,
     )
 
-    print("Live trading: DISABLED")
+    print(
+        "Paper trading: ENABLED",
+        flush=True,
+    )
+
+    print(
+        "Live trading: DISABLED",
+        flush=True,
+    )
 
 
 # ==========================================
-# 6. RUNTIME DEACTIVATION
+# 7. RUNTIME DEACTIVATION
 # ==========================================
 
 def deactivate_paper_mode():
@@ -144,9 +253,14 @@ def deactivate_paper_mode():
         flush=True,
     )
 
+    print(
+        "Database writes: DISABLED",
+        flush=True,
+    )
+
 
 # ==========================================
-# 7. RECOVER PENDING COMMIT
+# 8. RECOVER PENDING COMMIT
 # ==========================================
 
 def recover_startup():
@@ -159,6 +273,11 @@ def recover_startup():
             "Explicit activation required."
         )
 
+    # Do not start automatic recovery
+    # while market safety is blocked.
+
+    verify_market_safety()
+
     from engine_safety import (
         load_safety,
         recover_pending_event,
@@ -166,9 +285,23 @@ def recover_startup():
 
     safety = load_safety()
 
-    if not safety["halted"]:
+    if not isinstance(safety, dict):
+
+        raise RuntimeError(
+            "Invalid cloud safety status."
+        )
+
+    if safety.get("halted") is False:
+
+        verify_cloud_safety()
 
         return
+
+    if safety.get("halted") is not True:
+
+        raise RuntimeError(
+            "Cloud safety status uncertain."
+        )
 
     if safety.get("halt_reason") != "PENDING_COMMIT":
 
@@ -176,7 +309,24 @@ def recover_startup():
             "Cloud safety lock is active."
         )
 
+    if not safety.get("pending_event_id"):
+
+        raise RuntimeError(
+            "Pending event ID missing."
+        )
+
+    if not isinstance(
+        safety.get("pending_event"),
+        dict,
+    ):
+
+        raise RuntimeError(
+            "Pending event payload missing."
+        )
+
     try:
+
+        verify_market_safety()
 
         config.ENGINE_ENABLED = True
 
@@ -185,6 +335,12 @@ def recover_startup():
         result = recover_pending_event(
             enable_write=True
         )
+
+        if not isinstance(result, dict):
+
+            raise RuntimeError(
+                "Invalid recovery result."
+            )
 
         if result.get("status") not in {
             "PENDING_COMMIT_RECOVERED",
@@ -195,7 +351,12 @@ def recover_startup():
                 "Pending recovery failed."
             )
 
-        print("Startup recovery: PASSED")
+        verify_cloud_safety()
+
+        print(
+            "Startup recovery: PASSED",
+            flush=True,
+        )
 
     finally:
 
@@ -203,7 +364,7 @@ def recover_startup():
 
 
 # ==========================================
-# 8. PROTECTED RUNNER
+# 9. PROTECTED RUNNER
 # ==========================================
 
 def start_paper_runner(max_cycles=3):
@@ -220,9 +381,52 @@ def start_paper_runner(max_cycles=3):
             "Cycle count must be 1-30."
         )
 
+    validate_base_config()
+
     try:
 
+        if not activation_requested():
+
+            raise RuntimeError(
+                "Explicit activation required."
+            )
+
+        print("=" * 45, flush=True)
+
+        print(
+            "DOGE AI SCALPER PRO",
+            flush=True,
+        )
+
+        print(
+            "PAPER ACTIVATION V" + VERSION,
+            flush=True,
+        )
+
+        print(
+            "MODE: PAPER TRADING",
+            flush=True,
+        )
+
+        print(
+            "LIVE TRADING: DISABLED",
+            flush=True,
+        )
+
+        print("=" * 45, flush=True)
+
+        # First market safety gate.
+
+        verify_market_safety()
+
+        # Recover only previously pending
+        # database operations.
+
         recover_startup()
+
+        # Verify safety again before activation.
+
+        verify_market_safety()
 
         activate_paper_mode()
 
@@ -231,6 +435,10 @@ def start_paper_runner(max_cycles=3):
         from shutdown_guard import (
             drain_open_position,
         )
+
+        # Final verification before running.
+
+        verify_market_safety()
 
         runner.STOP_EVENT.clear()
 
@@ -244,15 +452,37 @@ def start_paper_runner(max_cycles=3):
 
         )
 
+        if not isinstance(result, dict):
+
+            raise RuntimeError(
+                "Invalid runner result."
+            )
+
+        if result.get("status") == "MARKET_BLOCKED":
+
+            raise MarketCooldownError(
+                "Runner stopped by market safety."
+            )
+
         if result.get("status") != "STOPPED":
 
             raise RuntimeError(
                 "Unexpected runner status."
             )
 
-        print("Normal runner stop confirmed")
+        print(
+            "Normal runner stop confirmed",
+            flush=True,
+        )
 
-        print("Starting shutdown protection")
+        print(
+            "Starting shutdown protection",
+            flush=True,
+        )
+
+        # Shutdown Guard V1.1 independently
+        # verifies market safety before requesting
+        # any execution price.
 
         shutdown_result = drain_open_position(
 
@@ -261,6 +491,12 @@ def start_paper_runner(max_cycles=3):
             max_seconds=420,
 
         )
+
+        if not isinstance(shutdown_result, dict):
+
+            raise RuntimeError(
+                "Invalid shutdown result."
+            )
 
         if shutdown_result.get("status") != "SAFE_SHUTDOWN":
 
@@ -274,7 +510,12 @@ def start_paper_runner(max_cycles=3):
                 "Position remains open."
             )
 
-        print("PROTECTED SHUTDOWN PASSED")
+        verify_cloud_safety()
+
+        print(
+            "PROTECTED SHUTDOWN PASSED",
+            flush=True,
+        )
 
         return {
 
@@ -285,6 +526,39 @@ def start_paper_runner(max_cycles=3):
             "position_open": False,
 
         }
+
+    except MarketCooldownError:
+
+        print("=" * 45, flush=True)
+
+        print(
+            "ACTIVATION STATUS: MARKET_BLOCKED",
+            flush=True,
+        )
+
+        print(
+            "MARKET RETRIES: DISABLED",
+            flush=True,
+        )
+
+        print(
+            "NO FORCED EXIT",
+            flush=True,
+        )
+
+        print(
+            "MANUAL SAFETY REVIEW REQUIRED",
+            flush=True,
+        )
+
+        print(
+            "SAFE SHUTDOWN NOT CONFIRMED",
+            flush=True,
+        )
+
+        print("=" * 45, flush=True)
+
+        raise
 
     except Exception:
 
@@ -306,7 +580,7 @@ def start_paper_runner(max_cycles=3):
 
 
 # ==========================================
-# 9. READ-ONLY CHECK
+# 10. READ-ONLY CHECK
 # ==========================================
 
 def check_activation():
@@ -317,7 +591,15 @@ def check_activation():
 
     safety = load_safety()
 
-    print("PAPER ACTIVATION V2.0")
+    print("=" * 45)
+
+    print("DOGE AI SCALPER PRO")
+
+    print("PAPER ACTIVATION V" + VERSION)
+
+    print("MODE: READ ONLY")
+
+    print("=" * 45)
 
     print("Paper trading: ENABLED")
 
@@ -336,16 +618,61 @@ def check_activation():
 
     print(
         "Cloud safety halted:",
-        safety["halted"],
+        safety.get("halted"),
     )
+
+    print(
+        "Pending event:",
+        safety.get("pending_event_id") is not None,
+    )
+
+    market_ready = False
+
+    try:
+
+        verify_market_safety()
+
+        market_ready = True
+
+        print(
+            "Market safety: READY"
+        )
+
+    except MarketCooldownError:
+
+        print(
+            "Market safety: BLOCKED"
+        )
+
+        print(
+            "Paper activation: DENIED"
+        )
 
     print("Database writes: NONE")
 
-    print("ACTIVATION CHECK PASSED")
+    print("Binance requests: NONE")
+
+    print("READ-ONLY CHECK COMPLETED")
+
+    print("=" * 45)
+
+    return {
+
+        "status": "READ_ONLY",
+
+        "market_ready": market_ready,
+
+        "engine_enabled": False,
+
+        "database_writes": False,
+
+        "live_trading": False,
+
+    }
 
 
 # ==========================================
-# 10. COMMAND LINE
+# 11. COMMAND LINE
 # ==========================================
 
 def main():
@@ -384,6 +711,10 @@ def main():
 
     return check_activation()
 
+
+# ==========================================
+# 12. SAFE STARTUP
+# ==========================================
 
 if __name__ == "__main__":
 
