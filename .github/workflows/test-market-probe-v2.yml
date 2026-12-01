@@ -1,0 +1,162 @@
+
+name: Test Market Probe V2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-market-probe-v2-offline
+  cancel-in-progress: false
+
+jobs:
+
+  test-market-probe-v2:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      SUPABASE_URL: ""
+      SUPABASE_SERVICE_ROLE_KEY: ""
+      DOGE_PAPER_ACTIVATION: ""
+      DOGE_MARKET_START: ""
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Verify default safety settings
+        run: |
+          python - <<'PY'
+          import config
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("PAPER TRADING: ENABLED")
+          print("LIVE TRADING: DISABLED")
+          print("ENGINE: DISABLED")
+          print("DATABASE WRITES: DISABLED")
+          print("INITIAL CONFIGURATION: SAFE")
+          PY
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile config.py
+          python -m py_compile storage.py
+          python -m py_compile market_safety.py
+          python -m py_compile market_connection.py
+          python -m py_compile market_probe.py
+          python -m py_compile test_market_probe_v2.py
+
+      - name: Run 30 offline probe tests
+        run: |
+          python - <<'PY'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "test_market_probe_v2"
+          )
+
+          count = suite.countTestCases()
+
+          if count != 30:
+              raise RuntimeError(
+                  f"Expected 30 tests, found {count}"
+              )
+
+          result = unittest.TextTestRunner(
+              verbosity=2
+          ).run(suite)
+
+          if not result.wasSuccessful():
+              raise SystemExit(1)
+
+          if result.testsRun != 30:
+              raise SystemExit(
+                  "Incomplete test execution"
+              )
+
+          if result.skipped:
+              raise SystemExit(
+                  "Skipped tests detected"
+              )
+
+          print("MARKET PROBE V2: 30/30 PASSED")
+          PY
+
+      - name: Verify final safety settings
+        run: |
+          python - <<'PY'
+          import config
+          import market_probe as probe
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          assert probe.REAL_MARKET_ENABLED is False
+          assert probe.REAL_DATABASE_ENABLED is False
+          assert probe.AUTOMATIC_RETRIES is False
+          assert probe.MARKET_LOCK_REQUIRED is True
+          assert probe.MAX_PROBE_REQUESTS == 1
+
+          assert probe.validate_configuration() is True
+
+          status = probe.probe_status()
+
+          assert status["real_probe_ready"] is False
+          assert status["financial_writes"] is False
+          assert status["authorization_required"] is True
+
+          print("FINAL CONFIGURATION: SAFE")
+          print("REAL MARKET ACCESS: DISABLED")
+          print("REAL DATABASE ACCESS: DISABLED")
+          print("FINANCIAL WRITES: DISABLED")
+          PY
+
+      - name: Market Probe V2 success report
+        if: ${{ success() }}
+        run: |
+          echo "========================================"
+          echo "DOGE AI SCALPER PRO"
+          echo "MARKET PROBE V2: SUCCESS"
+          echo "OFFLINE TESTS: 30/30 PASSED"
+          echo "AUTOMATIC RETRIES: DISABLED"
+          echo "REAL MARKET ACCESS: DISABLED"
+          echo "REAL DATABASE ACCESS: DISABLED"
+          echo "KEEP MARKET LOCK ACTIVE"
+          echo "KEEP ENGINE DISABLED"
+          echo "========================================"
+
+      - name: Market Probe V2 failure report
+        if: ${{ failure() }}
+        run: |
+          echo "========================================"
+          echo "MARKET PROBE V2: FAILED"
+          echo "MANUAL REVIEW REQUIRED"
+          echo "DO NOT ACTIVATE ENGINE"
+          echo "DO NOT REMOVE MARKET LOCK"
+          echo "DO NOT ENABLE REAL MARKET ACCESS"
+          echo "========================================"
