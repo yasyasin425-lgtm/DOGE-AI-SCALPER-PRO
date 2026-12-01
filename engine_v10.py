@@ -1,8 +1,11 @@
-
 """
-DOGE AI SCALPER PRO V10.0
+DOGE AI SCALPER PRO V10.1
 Optimized Persistent Safety Engine
+Market Safety Integration
+Protected Entry and Exit
+Protected Cloud Commit
 PAPER TRADING ONLY
+LIVE TRADING FORBIDDEN
 """
 
 import config
@@ -29,7 +32,10 @@ from engine_v7 import (
     validate_precision,
 )
 
-from engine_v9 import startup_safety
+from engine_v9 import (
+    startup_safety,
+    verify_market_safety,
+)
 
 from paper_engine_v3 import (
     run_cycle,
@@ -43,14 +49,88 @@ from engine_safety import (
     protected_commit,
 )
 
+from market_connection import (
+    MarketCooldownError,
+)
+
 
 # ==========================================
-# 1. OPTIMIZED ENTRY ANALYSIS
+# 1. ENGINE SETTINGS
 # ==========================================
 
-def prepare_entry_event(wallet, checkpoint):
+VERSION = "10.1"
+
+
+# ==========================================
+# 2. VALIDATE ENGINE PERMISSIONS
+# ==========================================
+
+def validate_engine_permissions(
+    *,
+    enable_write=False,
+):
+
+    validate_mode()
+
+    if type(enable_write) is not bool:
+
+        raise RuntimeError(
+            "Invalid write permission."
+        )
+
+    if config.PAPER_TRADING is not True:
+
+        raise RuntimeError(
+            "Paper trading required."
+        )
+
+    if config.LIVE_TRADING is not False:
+
+        raise RuntimeError(
+            "Live trading forbidden."
+        )
+
+    if config.ENGINE_ENABLED is not enable_write:
+
+        raise RuntimeError(
+            "Engine permission mismatch."
+        )
+
+    if config.ENABLE_DATABASE_WRITES is not enable_write:
+
+        raise RuntimeError(
+            "Database write permission mismatch."
+        )
+
+    return True
+
+
+# ==========================================
+# 3. OPTIMIZED ENTRY ANALYSIS
+# ==========================================
+
+def prepare_entry_event(
+    wallet,
+    checkpoint,
+):
+
+    validate_wallet(wallet)
+
+    if wallet.get("position") is not None:
+
+        raise RuntimeError(
+            "Entry forbidden while position is open."
+        )
+
+    # Verify market safety before analysis.
+
+    verify_market_safety()
 
     snapshot, candles = analyze_market()
+
+    # Verify market safety after candle requests.
+
+    verify_market_safety()
 
     candle_time = int(
         snapshot["candle_time"]
@@ -60,75 +140,154 @@ def prepare_entry_event(wallet, checkpoint):
 
         if candle_time <= checkpoint:
 
-            print("Candle already processed.")
+            print(
+                "Candle already processed.",
+                flush=True,
+            )
 
             return None
 
     if signal_exists(candle_time):
 
-        print("Historical signal protected.")
+        print(
+            "Historical signal protected.",
+            flush=True,
+        )
 
         return None
 
+    # Verify before requesting execution price.
+
+    verify_market_safety()
+
     snapshot = prepare_execution(
+
         wallet,
+
         snapshot,
+
     )
 
+    # Stop if execution quote triggered
+    # a market safety lock.
+
+    verify_market_safety()
+
     result = run_cycle(
+
         wallet,
+
         snapshot,
+
         candles,
+
     )
+
+    if not isinstance(result, dict):
+
+        raise RuntimeError(
+            "Invalid entry cycle result."
+        )
 
     validate_wallet(
         result["state"]
     )
 
-    return build_event(
+    event = build_event(
+
         wallet,
+
         result,
+
         candle_time,
+
     )
+
+    verify_market_safety()
+
+    return event
 
 
 # ==========================================
-# 2. OPTIMIZED EXIT MONITOR
+# 4. OPTIMIZED EXIT MONITOR
 # ==========================================
 
 def prepare_exit_event(wallet):
+
+    validate_wallet(wallet)
 
     if wallet.get("position") is None:
 
         return None
 
+    # Never request an exit quote while
+    # the market safety lock is active.
+
+    verify_market_safety()
+
     result = run_exit_cycle(
         wallet
     )
+
+    # Reject uncertain or blocked market access.
+
+    verify_market_safety()
+
+    if not isinstance(result, dict):
+
+        raise RuntimeError(
+            "Invalid exit cycle result."
+        )
 
     validate_wallet(
         result["state"]
     )
 
-    return build_event(
+    event = build_event(
+
         wallet,
+
         result,
+
     )
+
+    verify_market_safety()
+
+    return event
 
 
 # ==========================================
-# 3. SELECT ENGINE CYCLE
+# 5. SELECT ENGINE CYCLE
 # ==========================================
 
 def prepare_fast_cycle(context):
 
+    if not isinstance(context, dict):
+
+        raise RuntimeError(
+            "Invalid engine context."
+        )
+
     wallet = context["wallet"]
+
+    validate_wallet(wallet)
 
     cycle_type = context["cycle_type"]
 
+    verify_market_safety()
+
     if cycle_type == "EXIT_MONITOR":
 
-        print("Cycle: EXIT MONITOR")
+        if wallet.get("position") is None:
+
+            raise RuntimeError(
+                "Exit cycle requires open position."
+            )
+
+        print(
+            "Cycle: EXIT MONITOR",
+            flush=True,
+        )
 
         return prepare_exit_event(
             wallet
@@ -136,11 +295,23 @@ def prepare_fast_cycle(context):
 
     if cycle_type == "ENTRY_ANALYSIS":
 
-        print("Cycle: ENTRY ANALYSIS")
+        if wallet.get("position") is not None:
+
+            raise RuntimeError(
+                "Entry cycle requires flat wallet."
+            )
+
+        print(
+            "Cycle: ENTRY ANALYSIS",
+            flush=True,
+        )
 
         return prepare_entry_event(
+
             wallet,
+
             context["checkpoint"],
+
         )
 
     raise RuntimeError(
@@ -149,7 +320,7 @@ def prepare_fast_cycle(context):
 
 
 # ==========================================
-# 4. VALIDATE PREPARED EVENT
+# 6. VALIDATE PREPARED EVENT
 # ==========================================
 
 def validate_event(event):
@@ -158,6 +329,28 @@ def validate_event(event):
 
         return
 
+    if not isinstance(event, dict):
+
+        raise RuntimeError(
+            "Invalid prepared event."
+        )
+
+    required = {
+
+        "p_state",
+
+        "p_payload",
+
+        "p_event_type",
+
+    }
+
+    if not required.issubset(event):
+
+        raise RuntimeError(
+            "Incomplete prepared event."
+        )
+
     validate_wallet(
         event["p_state"]
     )
@@ -165,6 +358,12 @@ def validate_event(event):
     validate_precision(event)
 
     payload = event["p_payload"]
+
+    if not isinstance(payload, dict):
+
+        raise RuntimeError(
+            "Invalid event payload."
+        )
 
     if payload.get("paper_trading") is not True:
 
@@ -178,38 +377,172 @@ def validate_event(event):
             "Live trading forbidden."
         )
 
+    if event["p_event_type"] not in {
+
+        "ENTRY",
+
+        "EXIT",
+
+        "SIGNAL",
+
+    }:
+
+        raise RuntimeError(
+            "Unsupported engine event."
+        )
+
 
 # ==========================================
-# 5. MAIN ENGINE
+# 7. VALIDATE CYCLE EVENT
 # ==========================================
 
-def main(*, enable_write=False):
+def validate_cycle_event(
+    context,
+    event,
+):
 
-    validate_mode()
+    if event is None:
 
-    print("=" * 45)
+        return
 
-    print("DOGE AI SCALPER PRO V10.0")
+    cycle_type = context["cycle_type"]
 
-    print("Mode: PAPER TRADING")
+    event_type = event["p_event_type"]
 
-    print("Live trading: DISABLED")
+    wallet = context["wallet"]
 
-    print("Storage: OPTIMIZED")
+    new_wallet = event["p_state"]
 
-    print("=" * 45)
+    if cycle_type == "ENTRY_ANALYSIS":
+
+        if event_type not in {
+
+            "ENTRY",
+
+            "SIGNAL",
+
+        }:
+
+            raise RuntimeError(
+                "Invalid entry cycle event."
+            )
+
+        if wallet.get("position") is not None:
+
+            raise RuntimeError(
+                "Original wallet is not flat."
+            )
+
+        if event_type == "ENTRY":
+
+            if new_wallet.get("position") is None:
+
+                raise RuntimeError(
+                    "Entry position missing."
+                )
+
+        if event_type == "SIGNAL":
+
+            if new_wallet.get("position") is not None:
+
+                raise RuntimeError(
+                    "Signal cannot open position."
+                )
+
+    elif cycle_type == "EXIT_MONITOR":
+
+        if event_type != "EXIT":
+
+            raise RuntimeError(
+                "Exit cycle cannot create entry."
+            )
+
+        if wallet.get("position") is None:
+
+            raise RuntimeError(
+                "Original position missing."
+            )
+
+        if new_wallet.get("position") is not None:
+
+            raise RuntimeError(
+                "Exit position remains open."
+            )
+
+    else:
+
+        raise RuntimeError(
+            "Unknown cycle type."
+        )
 
 
-    # Startup protection
+# ==========================================
+# 8. MAIN ENGINE CYCLE
+# ==========================================
+
+def run_engine_cycle(
+    *,
+    enable_write=False,
+):
+
+    validate_engine_permissions(
+        enable_write=enable_write
+    )
+
+    print("=" * 45, flush=True)
+
+    print(
+        "DOGE AI SCALPER PRO V" + VERSION,
+        flush=True,
+    )
+
+    print(
+        "Mode: PAPER TRADING",
+        flush=True,
+    )
+
+    print(
+        "Live trading: DISABLED",
+        flush=True,
+    )
+
+    print(
+        "Storage: OPTIMIZED",
+        flush=True,
+    )
+
+    print(
+        "Market protection: ENABLED",
+        flush=True,
+    )
+
+    print("=" * 45, flush=True)
+
+
+    # ======================================
+    # 9. STARTUP PROTECTION
+    # ======================================
+
+    verify_market_safety()
 
     startup_safety(
         enable_write=enable_write
     )
 
+    verify_market_safety()
 
-    # Load essential data only
+
+    # ======================================
+    # 10. LOAD AUTHORITATIVE CLOUD STATE
+    # ======================================
 
     context = load_engine_context()
+
+    if not isinstance(context, dict):
+
+        raise RuntimeError(
+            "Invalid cloud engine context."
+        )
 
     wallet = context["wallet"]
 
@@ -221,15 +554,25 @@ def main(*, enable_write=False):
         context["safety"]
     )
 
+    context_backup = deepcopy(context)
 
-    # Prepare optimized cycle
+
+    # ======================================
+    # 11. PREPARE OPTIMIZED CYCLE
+    # ======================================
+
+    verify_market_safety()
 
     event = prepare_fast_cycle(
         context
     )
 
+    verify_market_safety()
 
-    # Protect original wallet
+
+    # ======================================
+    # 12. PROTECT ORIGINAL DATA
+    # ======================================
 
     if wallet != wallet_backup:
 
@@ -237,25 +580,46 @@ def main(*, enable_write=False):
             "Original wallet modified."
         )
 
+    if context != context_backup:
 
-    # Validate prepared event
-
-    validate_event(event)
-
-    if event is None:
-
-        print("No event required.")
-
-    else:
-
-        print(
-            "Prepared event:",
-            event["p_event_type"],
+        raise RuntimeError(
+            "Original engine context modified."
         )
 
 
     # ======================================
-    # 6. READ-ONLY MODE
+    # 13. VALIDATE PREPARED EVENT
+    # ======================================
+
+    validate_event(event)
+
+    validate_cycle_event(
+        context,
+        event,
+    )
+
+    if event is None:
+
+        print(
+            "No event required.",
+            flush=True,
+        )
+
+    else:
+
+        print(
+
+            "Prepared event:",
+
+            event["p_event_type"],
+
+            flush=True,
+
+        )
+
+
+    # ======================================
+    # 14. DRY RUN MODE
     # ======================================
 
     if not config.ENGINE_ENABLED:
@@ -272,17 +636,42 @@ def main(*, enable_write=False):
                 "Cloud safety changed."
             )
 
-        print("Wallet protection: PASSED")
+        verify_market_safety()
 
-        print("Safety protection: PASSED")
+        print(
+            "Wallet protection: PASSED",
+            flush=True,
+        )
 
-        print("Full signal history: NOT LOADED")
+        print(
+            "Safety protection: PASSED",
+            flush=True,
+        )
 
-        print("Database writes: DISABLED")
+        print(
+            "Market protection: PASSED",
+            flush=True,
+        )
 
-        print("Live trading: DISABLED")
+        print(
+            "Full signal history: NOT LOADED",
+            flush=True,
+        )
 
-        print("ENGINE V10 DRY RUN PASSED")
+        print(
+            "Trading database writes: DISABLED",
+            flush=True,
+        )
+
+        print(
+            "Live trading: DISABLED",
+            flush=True,
+        )
+
+        print(
+            "ENGINE V10.1 DRY RUN PASSED",
+            flush=True,
+        )
 
         return {
 
@@ -294,8 +683,12 @@ def main(*, enable_write=False):
 
 
     # ======================================
-    # 7. PROTECTED PAPER COMMIT
+    # 15. PROTECTED PAPER COMMIT
     # ======================================
+
+    validate_engine_permissions(
+        enable_write=enable_write
+    )
 
     if enable_write is not True:
 
@@ -303,10 +696,35 @@ def main(*, enable_write=False):
             "Explicit write permission required."
         )
 
+    verify_engine_ready()
+
+    # Reject an event if the authoritative
+    # wallet changed during preparation.
+
+    if load_state_exact() != wallet_backup:
+
+        raise RuntimeError(
+            "Cloud wallet changed before commit."
+        )
+
+    # Final market safety verification
+    # before protected financial commit.
+
+    verify_market_safety()
+
     result = protected_commit(
+
         event,
+
         enable_write=True,
+
     )
+
+    if not isinstance(result, dict):
+
+        raise RuntimeError(
+            "Invalid protected commit result."
+        )
 
     status = result.get("status")
 
@@ -324,9 +742,31 @@ def main(*, enable_write=False):
             "Unexpected commit status."
         )
 
+    if status in {
+
+        "COMMITTED",
+
+        "RECOVERED_COMMIT",
+
+    }:
+
+        if result.get("saved") is not True:
+
+            raise RuntimeError(
+                "Commit confirmation missing."
+            )
+
+    if status == "NO_EVENT":
+
+        if event is not None:
+
+            raise RuntimeError(
+                "Prepared event was not committed."
+            )
+
 
     # ======================================
-    # 8. FINAL VERIFICATION
+    # 16. FINAL CLOUD VERIFICATION
     # ======================================
 
     confirmed_wallet = load_state_exact()
@@ -337,19 +777,113 @@ def main(*, enable_write=False):
 
     verify_engine_ready()
 
-    print("Commit status:", status)
+    if event is not None:
 
-    print("Wallet verification: PASSED")
+        if confirmed_wallet != event["p_state"]:
 
-    print("Safety verification: PASSED")
+            raise RuntimeError(
+                "Confirmed wallet mismatch."
+            )
 
-    print("ENGINE V10 CYCLE COMPLETED")
+    elif confirmed_wallet != wallet_backup:
+
+        raise RuntimeError(
+            "Wallet changed without event."
+        )
+
+    print(
+
+        "Commit status:",
+
+        status,
+
+        flush=True,
+
+    )
+
+    print(
+        "Wallet verification: PASSED",
+        flush=True,
+    )
+
+    print(
+        "Safety verification: PASSED",
+        flush=True,
+    )
+
+    print(
+        "ENGINE V10.1 CYCLE COMPLETED",
+        flush=True,
+    )
 
     return result
 
 
 # ==========================================
-# 9. SAFE DEFAULT ENTRY POINT
+# 17. MARKET SAFETY ERROR HANDLING
+# ==========================================
+
+def main(*, enable_write=False):
+
+    try:
+
+        return run_engine_cycle(
+            enable_write=enable_write
+        )
+
+    except MarketCooldownError:
+
+        print("=" * 45, flush=True)
+
+        print(
+            "ENGINE STATUS: MARKET_BLOCKED",
+            flush=True,
+        )
+
+        print(
+            "MARKET SAFETY STOP",
+            flush=True,
+        )
+
+        print(
+            "AUTOMATIC RETRY: DISABLED",
+            flush=True,
+        )
+
+        print(
+            "FORCED EXIT: DISABLED",
+            flush=True,
+        )
+
+        print(
+            "MANUAL SAFETY REVIEW REQUIRED",
+            flush=True,
+        )
+
+        print("=" * 45, flush=True)
+
+        # Propagate the error to Runner
+        # and Activation safety handlers.
+
+        raise
+
+    except Exception:
+
+        print(
+            "ENGINE V10.1 CYCLE INTERRUPTED",
+            flush=True,
+        )
+
+        print(
+            "CHECK CLOUD SAFETY BEFORE RESTART",
+            flush=True,
+        )
+
+        raise
+
+
+# ==========================================
+# 18. SAFE DEFAULT ENTRY POINT
 # ==========================================
 
 if __name__ == "__main__":
