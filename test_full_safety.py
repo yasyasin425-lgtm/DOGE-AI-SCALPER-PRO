@@ -1,11 +1,9 @@
 """
 DOGE AI SCALPER PRO
-Full Offline Safety Tests V1.0
-
-No real Binance requests.
-No real Supabase requests.
-No real financial operations.
-Mock data only.
+Full Offline Safety Tests V1.1
+54 test cases
+Mock data only
+No real Binance or Supabase requests
 """
 
 import unittest
@@ -20,6 +18,7 @@ from unittest.mock import patch, MagicMock
 
 import requests
 
+VERSION = "1.1"
 
 # ==========================================
 # 1. OFFLINE NETWORK GUARD
@@ -33,50 +32,34 @@ class NetworkForbiddenError(RuntimeError):
 
 
 def deny_network(*args, **kwargs):
-
     NETWORK_ATTEMPTS.append(True)
-
     raise NetworkForbiddenError(
         "Real network access forbidden."
     )
 
 
 def setUpModule():
-
     NETWORK_ATTEMPTS.clear()
 
     targets = [
-
         "socket.socket.connect",
-
         "socket.socket.connect_ex",
-
         "socket.create_connection",
-
         "socket.getaddrinfo",
-
         "requests.sessions.Session.request",
-
     ]
 
     for target in targets:
-
         guard = patch(
             target,
             side_effect=deny_network,
         )
-
         guard.start()
-
-        unittest.addModuleCleanup(
-            guard.stop
-        )
+        unittest.addModuleCleanup(guard.stop)
 
 
 def tearDownModule():
-
     if NETWORK_ATTEMPTS:
-
         raise AssertionError(
             "Unexpected real network attempts: "
             + str(len(NETWORK_ATTEMPTS))
@@ -93,86 +76,50 @@ def tearDownModule():
 # ==========================================
 
 def mock_wallet():
-
     return {
-
         "balance": Decimal("100.00"),
-
         "realized_pnl": Decimal("0.00"),
-
         "position": None,
-
         "closed_trades": [],
-
         "day_start_balance": Decimal("100.00"),
-
         "daily_realized_pnl": Decimal("0.00"),
-
     }
 
 
 def mock_market(**changes):
-
     status = {
-
         "provider": "Binance",
-
         "blocked": False,
-
         "remaining_seconds": 0,
-
         "persistent_safety": True,
-
         "local_halt": False,
-
     }
-
     status.update(changes)
-
     return status
 
 
 def mock_safety(**changes):
-
     safety = {
-
         "halted": False,
-
         "halt_reason": None,
-
         "pending_event_id": None,
-
         "pending_event": None,
-
     }
-
     safety.update(changes)
-
     return safety
 
 
 def mock_market_record(**changes):
-
     safety = {
-
         "provider": "Binance",
-
         "blocked": False,
-
         "manual_review_required": False,
-
         "request_in_progress": False,
-
         "request_token": None,
-
         "blocked_until": None,
-
         "http_status": None,
-
     }
-
     safety.update(changes)
-
     return safety
 
 
@@ -183,33 +130,21 @@ def mock_market_record(**changes):
 class OfflineTestCase(unittest.TestCase):
 
     def setUp(self):
-
         import config
 
         self.config = config
 
         flags = {
-
             "PAPER_TRADING": True,
-
             "LIVE_TRADING": False,
-
             "ENGINE_ENABLED": False,
-
             "ENABLE_DATABASE_WRITES": False,
-
         }
 
         for name, value in flags.items():
-
-            self.mock(
-                config,
-                name,
-                value,
-            )
+            self.mock(config, name, value)
 
     def mock(self, module, name, *args, **kwargs):
-
         patcher = patch.object(
             module,
             name,
@@ -218,17 +153,12 @@ class OfflineTestCase(unittest.TestCase):
         )
 
         result = patcher.start()
-
-        self.addCleanup(
-            patcher.stop
-        )
+        self.addCleanup(patcher.stop)
 
         return result
 
     def enable_mock_writes(self):
-
         self.config.ENGINE_ENABLED = True
-
         self.config.ENABLE_DATABASE_WRITES = True
 
 
@@ -239,7 +169,6 @@ class OfflineTestCase(unittest.TestCase):
 class MarketSafetyTests(OfflineTestCase):
 
     def test_persistent_initial_lock(self):
-
         import market_safety as ms
 
         self.mock(
@@ -254,11 +183,9 @@ class MarketSafetyTests(OfflineTestCase):
         with self.assertRaises(
             ms.PersistentMarketSafetyError
         ):
-
             ms.verify_market_access()
 
     def test_manual_review_blocks_access(self):
-
         import market_safety as ms
 
         self.mock(
@@ -272,11 +199,9 @@ class MarketSafetyTests(OfflineTestCase):
         with self.assertRaises(
             ms.PersistentMarketSafetyError
         ):
-
             ms.verify_market_access()
 
     def test_active_cooldown_blocks_access(self):
-
         import market_safety as ms
 
         self.mock(
@@ -292,24 +217,13 @@ class MarketSafetyTests(OfflineTestCase):
         with self.assertRaises(
             ms.PersistentMarketSafetyError
         ):
-
             ms.verify_market_access()
 
     def test_request_lock_visible(self):
-
         import market_connection as mc
 
-        self.mock(
-            mc,
-            "LOCAL_HALT",
-            False,
-        )
-
-        self.mock(
-            mc,
-            "BLOCKED_UNTIL",
-            0.0,
-        )
+        self.mock(mc, "LOCAL_HALT", False)
+        self.mock(mc, "BLOCKED_UNTIL", 0.0)
 
         self.mock(
             mc,
@@ -322,12 +236,9 @@ class MarketSafetyTests(OfflineTestCase):
 
         result = mc.connection_status()
 
-        self.assertTrue(
-            result["blocked"]
-        )
+        self.assertTrue(result["blocked"])
 
     def test_unavailable_safety_fails_closed(self):
-
         import market_connection as mc
 
         self.mock(
@@ -340,13 +251,8 @@ class MarketSafetyTests(OfflineTestCase):
 
         result = mc.connection_status()
 
-        self.assertTrue(
-            result["blocked"]
-        )
-
-        self.assertFalse(
-            result["persistent_safety"]
-        )
+        self.assertTrue(result["blocked"])
+        self.assertFalse(result["persistent_safety"])
 
 
 # ==========================================
@@ -356,17 +262,12 @@ class MarketSafetyTests(OfflineTestCase):
 class EngineV9Tests(OfflineTestCase):
 
     def test_legacy_engine_disabled(self):
-
         import engine_v9 as v9
 
         with self.assertRaises(RuntimeError):
-
-            v9.main(
-                enable_write=False
-            )
+            v9.main(enable_write=False)
 
     def test_market_ready(self):
-
         import engine_v9 as v9
 
         self.mock(
@@ -380,7 +281,6 @@ class EngineV9Tests(OfflineTestCase):
         )
 
     def test_invalid_market_status_rejected(self):
-
         import engine_v9 as v9
 
         status = self.mock(
@@ -389,39 +289,26 @@ class EngineV9Tests(OfflineTestCase):
         )
 
         invalid = [
-
             None,
-
             {},
-
             mock_market(blocked=True),
-
             mock_market(local_halt=True),
-
             mock_market(persistent_safety=False),
-
             mock_market(remaining_seconds=60),
-
             mock_market(remaining_seconds=False),
-
             mock_market(provider="UNKNOWN"),
-
         ]
 
         for value in invalid:
-
             with self.subTest(status=value):
-
                 status.return_value = value
 
                 with self.assertRaises(
                     v9.MarketCooldownError
                 ):
-
                     v9.verify_market_safety()
 
     def test_blocked_startup_stops_before_cloud(self):
-
         import engine_v9 as v9
 
         self.mock(
@@ -432,11 +319,7 @@ class EngineV9Tests(OfflineTestCase):
             ),
         )
 
-        cloud = self.mock(
-            v9,
-            "load_safety",
-        )
-
+        cloud = self.mock(v9, "load_safety")
         recovery = self.mock(
             v9,
             "recover_pending_event",
@@ -445,29 +328,21 @@ class EngineV9Tests(OfflineTestCase):
         with self.assertRaises(
             v9.MarketCooldownError
         ):
-
             v9.startup_safety()
 
         cloud.assert_not_called()
-
         recovery.assert_not_called()
 
     def test_dry_run_never_recovers_pending(self):
-
         import engine_v9 as v9
 
         pending = mock_safety(
-
             halted=True,
-
             halt_reason="PENDING_COMMIT",
-
             pending_event_id="MOCK-EVENT",
-
             pending_event={
                 "p_event_id": "MOCK-EVENT"
             },
-
         )
 
         self.mock(
@@ -489,19 +364,13 @@ class EngineV9Tests(OfflineTestCase):
 
         result = v9.startup_safety()
 
-        self.assertEqual(
-            result,
-            pending,
-        )
-
+        self.assertEqual(result, pending)
         recovery.assert_not_called()
 
     def test_invalid_pending_record(self):
-
         import engine_v9 as v9
 
         with self.assertRaises(RuntimeError):
-
             v9.validate_safety_record(
                 mock_safety(
                     pending_event_id="MOCK-EVENT"
@@ -509,7 +378,6 @@ class EngineV9Tests(OfflineTestCase):
             )
 
     def test_pending_recovery_compatibility(self):
-
         import engine_v9 as v9
         import engine_safety as es
 
@@ -520,15 +388,10 @@ class EngineV9Tests(OfflineTestCase):
         }
 
         pending = mock_safety(
-
             halted=True,
-
             halt_reason="PENDING_COMMIT",
-
             pending_event_id="MOCK-EVENT",
-
             pending_event=event,
-
         )
 
         self.mock(
@@ -583,9 +446,7 @@ class EngineV9Tests(OfflineTestCase):
             enable_write=True
         )
 
-        self.assertFalse(
-            result["halted"]
-        )
+        self.assertFalse(result["halted"])
 
         release.assert_called_once_with(
             "MOCK-EVENT",
@@ -600,21 +461,14 @@ class EngineV9Tests(OfflineTestCase):
 class EngineV10Tests(OfflineTestCase):
 
     def prepare_context(self, v10):
-
         wallet = mock_wallet()
-
         safety = mock_safety()
 
         context = {
-
             "wallet": wallet,
-
             "safety": safety,
-
             "cycle_type": "ENTRY_ANALYSIS",
-
             "checkpoint": None,
-
         }
 
         self.mock(
@@ -656,7 +510,6 @@ class EngineV10Tests(OfflineTestCase):
         return context
 
     def test_dry_run_no_commit(self):
-
         import engine_v10 as v10
 
         self.prepare_context(v10)
@@ -679,14 +532,10 @@ class EngineV10Tests(OfflineTestCase):
             "DRY_RUN",
         )
 
-        self.assertFalse(
-            result["saved"]
-        )
-
+        self.assertFalse(result["saved"])
         commit.assert_not_called()
 
     def test_live_mode_rejected(self):
-
         import engine_v10 as v10
 
         self.config.LIVE_TRADING = True
@@ -697,23 +546,17 @@ class EngineV10Tests(OfflineTestCase):
         )
 
         with self.assertRaises(RuntimeError):
-
             v10.main()
 
         market.assert_not_called()
 
     def test_unauthorized_write_rejected(self):
-
         import engine_v10 as v10
 
         with self.assertRaises(RuntimeError):
-
-            v10.main(
-                enable_write=True
-            )
+            v10.main(enable_write=True)
 
     def test_market_block_prevents_analysis(self):
-
         import engine_v10 as v10
 
         self.mock(
@@ -737,25 +580,18 @@ class EngineV10Tests(OfflineTestCase):
         with self.assertRaises(
             v10.MarketCooldownError
         ):
-
             v10.main()
 
         analysis.assert_not_called()
-
         commit.assert_not_called()
 
     def test_wallet_mutation_detected(self):
-
         import engine_v10 as v10
 
-        context = self.prepare_context(v10)
+        self.prepare_context(v10)
 
         def mutate(data):
-
-            data["wallet"]["balance"] = (
-                Decimal("1")
-            )
-
+            data["wallet"]["balance"] = Decimal("1")
             return None
 
         self.mock(
@@ -773,13 +609,11 @@ class EngineV10Tests(OfflineTestCase):
             RuntimeError,
             "Original wallet modified",
         ):
-
             v10.main()
 
         commit.assert_not_called()
 
     def test_duplicate_candle_skipped(self):
-
         import engine_v10 as v10
 
         self.mock(
@@ -808,11 +642,9 @@ class EngineV10Tests(OfflineTestCase):
         )
 
         self.assertIsNone(result)
-
         execution.assert_not_called()
 
     def test_existing_signal_protected(self):
-
         import engine_v10 as v10
 
         self.mock(
@@ -847,48 +679,34 @@ class EngineV10Tests(OfflineTestCase):
         )
 
         self.assertIsNone(result)
-
         execution.assert_not_called()
 
     def test_exit_cycle_rejects_entry(self):
-
         import engine_v10 as v10
 
         wallet = mock_wallet()
-
-        wallet["position"] = {
-            "mock": True
-        }
+        wallet["position"] = {"mock": True}
 
         context = {
-
             "wallet": wallet,
-
             "cycle_type": "EXIT_MONITOR",
-
         }
 
         event = {
-
             "p_event_type": "ENTRY",
-
             "p_state": mock_wallet(),
-
         }
 
         with self.assertRaises(RuntimeError):
-
             v10.validate_cycle_event(
                 context,
                 event,
             )
 
     def test_market_block_after_analysis(self):
-
         import engine_v10 as v10
 
         self.prepare_context(v10)
-
         self.enable_mock_writes()
 
         market = self.mock(
@@ -898,13 +716,11 @@ class EngineV10Tests(OfflineTestCase):
         )
 
         def prepare(context):
-
             market.side_effect = (
                 v10.MarketCooldownError(
                     "Mock block after analysis."
                 )
             )
-
             return None
 
         self.mock(
@@ -921,19 +737,14 @@ class EngineV10Tests(OfflineTestCase):
         with self.assertRaises(
             v10.MarketCooldownError
         ):
-
-            v10.main(
-                enable_write=True
-            )
+            v10.main(enable_write=True)
 
         commit.assert_not_called()
 
     def test_final_market_gate_before_commit(self):
-
         import engine_v10 as v10
 
         self.prepare_context(v10)
-
         self.enable_mock_writes()
 
         self.mock(
@@ -949,13 +760,11 @@ class EngineV10Tests(OfflineTestCase):
         )
 
         def cloud_wallet():
-
             market.side_effect = (
                 v10.MarketCooldownError(
                     "Mock block before commit."
                 )
             )
-
             return mock_wallet()
 
         self.mock(
@@ -972,19 +781,14 @@ class EngineV10Tests(OfflineTestCase):
         with self.assertRaises(
             v10.MarketCooldownError
         ):
-
-            v10.main(
-                enable_write=True
-            )
+            v10.main(enable_write=True)
 
         commit.assert_not_called()
 
     def test_mock_protected_no_event(self):
-
         import engine_v10 as v10
 
         self.prepare_context(v10)
-
         self.enable_mock_writes()
 
         self.mock(
@@ -1002,9 +806,7 @@ class EngineV10Tests(OfflineTestCase):
             },
         )
 
-        result = v10.main(
-            enable_write=True
-        )
+        result = v10.main(enable_write=True)
 
         self.assertEqual(
             result["status"],
@@ -1024,7 +826,6 @@ class EngineV10Tests(OfflineTestCase):
 class ActivationTests(OfflineTestCase):
 
     def test_explicit_activation_required(self):
-
         import activation as ac
 
         self.mock(
@@ -1034,7 +835,6 @@ class ActivationTests(OfflineTestCase):
         )
 
         with self.assertRaises(RuntimeError):
-
             ac.activate_paper_mode()
 
         self.assertFalse(
@@ -1042,7 +842,6 @@ class ActivationTests(OfflineTestCase):
         )
 
     def test_blocked_market_prevents_activation(self):
-
         import activation as ac
 
         self.mock(
@@ -1067,7 +866,6 @@ class ActivationTests(OfflineTestCase):
         with self.assertRaises(
             ac.MarketCooldownError
         ):
-
             ac.activate_paper_mode()
 
         cloud.assert_not_called()
@@ -1081,7 +879,6 @@ class ActivationTests(OfflineTestCase):
         )
 
     def test_pending_cloud_event_blocks_activation(self):
-
         import activation as ac
         import engine_safety as es
 
@@ -1106,7 +903,6 @@ class ActivationTests(OfflineTestCase):
         )
 
         with self.assertRaises(RuntimeError):
-
             ac.activate_paper_mode()
 
         self.assertFalse(
@@ -1114,7 +910,6 @@ class ActivationTests(OfflineTestCase):
         )
 
     def test_mock_activation_and_deactivation(self):
-
         import activation as ac
 
         self.mock(
@@ -1136,7 +931,6 @@ class ActivationTests(OfflineTestCase):
         )
 
         try:
-
             ac.activate_paper_mode()
 
             self.assertTrue(
@@ -1152,7 +946,6 @@ class ActivationTests(OfflineTestCase):
             )
 
         finally:
-
             ac.deactivate_paper_mode()
 
         self.assertFalse(
@@ -1166,12 +959,12 @@ class ActivationTests(OfflineTestCase):
 
 # ==========================================
 # 8. SHUTDOWN GUARD V1.1 TESTS
+# CORRECTED IN TEST SUITE V1.1
 # ==========================================
 
 class ShutdownGuardTests(OfflineTestCase):
 
     def test_market_block_rejected(self):
-
         import shutdown_guard as sg
 
         self.mock(
@@ -1185,14 +978,14 @@ class ShutdownGuardTests(OfflineTestCase):
         with self.assertRaises(
             sg.MarketCooldownError
         ):
-
             sg.verify_shutdown_market()
 
     def test_flat_wallet_safe_shutdown(self):
-
         import shutdown_guard as sg
 
-        self.mock(
+        self.enable_mock_writes()
+
+        cycle = self.mock(
             sg,
             "exit_only_cycle",
             return_value={
@@ -1203,7 +996,7 @@ class ShutdownGuardTests(OfflineTestCase):
 
         result = sg.drain_open_position(
             max_seconds=10,
-            enable_write=False,
+            enable_write=True,
         )
 
         self.assertEqual(
@@ -1215,9 +1008,14 @@ class ShutdownGuardTests(OfflineTestCase):
             result["position_open"]
         )
 
-    def test_blocked_shutdown_never_retries(self):
+        cycle.assert_called_once_with(
+            enable_write=True
+        )
 
+    def test_blocked_shutdown_never_retries(self):
         import shutdown_guard as sg
+
+        self.enable_mock_writes()
 
         cycle = self.mock(
             sg,
@@ -1230,30 +1028,50 @@ class ShutdownGuardTests(OfflineTestCase):
         with self.assertRaises(
             sg.MarketCooldownError
         ):
+            sg.drain_open_position(
+                max_seconds=10,
+                enable_write=True,
+            )
 
+        cycle.assert_called_once_with(
+            enable_write=True
+        )
+
+    def test_invalid_drain_duration(self):
+        import shutdown_guard as sg
+
+        self.enable_mock_writes()
+
+        cycle = self.mock(
+            sg,
+            "exit_only_cycle",
+        )
+
+        for seconds in (0, -1, 421, True):
+            with self.subTest(seconds=seconds):
+                with self.assertRaises(ValueError):
+                    sg.drain_open_position(
+                        max_seconds=seconds,
+                        enable_write=True,
+                    )
+
+        cycle.assert_not_called()
+
+    def test_unauthorized_shutdown_rejected(self):
+        import shutdown_guard as sg
+
+        cycle = self.mock(
+            sg,
+            "exit_only_cycle",
+        )
+
+        with self.assertRaises(RuntimeError):
             sg.drain_open_position(
                 max_seconds=10,
                 enable_write=False,
             )
 
-        cycle.assert_called_once()
-
-    def test_invalid_drain_duration(self):
-
-        import shutdown_guard as sg
-
-        for seconds in (0, -1, 421, True):
-
-            with self.subTest(seconds=seconds):
-
-                with self.assertRaises(
-                    (ValueError, RuntimeError)
-                ):
-
-                    sg.drain_open_position(
-                        max_seconds=seconds,
-                        enable_write=False,
-                    )
+        cycle.assert_not_called()
 
 
 # ==========================================
@@ -1263,7 +1081,6 @@ class ShutdownGuardTests(OfflineTestCase):
 class RunnerTests(OfflineTestCase):
 
     def test_runner_stops_on_market_lock(self):
-
         import runner
 
         self.mock(
@@ -1307,7 +1124,6 @@ class RunnerTests(OfflineTestCase):
         engine.assert_not_called()
 
     def test_runner_never_retries_market_error(self):
-
         import runner
 
         self.mock(
@@ -1349,7 +1165,6 @@ class RunnerTests(OfflineTestCase):
         engine.assert_called_once()
 
     def test_runner_single_dry_cycle(self):
-
         import runner
 
         self.mock(
@@ -1412,7 +1227,6 @@ class RunnerTests(OfflineTestCase):
 class RecoveryTests(OfflineTestCase):
 
     def test_recovery_disabled(self):
-
         import recovery
 
         self.mock(
@@ -1429,23 +1243,17 @@ class RecoveryTests(OfflineTestCase):
         with self.assertRaises(
             recovery.MarketCooldownError
         ):
-
             recovery.main()
 
         wallet.assert_not_called()
 
     def test_recovery_market_access_disabled(self):
-
         import recovery
 
         with self.assertRaises(
             recovery.MarketCooldownError
         ):
-
-            recovery.fetch_candles(
-                0,
-                1,
-            )
+            recovery.fetch_candles(0, 1)
 
 
 # ==========================================
@@ -1455,7 +1263,6 @@ class RecoveryTests(OfflineTestCase):
 class LegacyBotTests(OfflineTestCase):
 
     def test_legacy_offline_status(self):
-
         import bot
 
         status = bot.main()
@@ -1473,8 +1280,8 @@ class LegacyBotTests(OfflineTestCase):
         )
 
     def test_legacy_market_access_disabled(self):
-
         import bot
+
         from market_connection import (
             MarketCooldownError,
         )
@@ -1482,56 +1289,38 @@ class LegacyBotTests(OfflineTestCase):
         with self.assertRaises(
             MarketCooldownError
         ):
-
             bot.fetch_market()
 
     def test_legacy_reset_forbidden(self):
-
         import bot
 
         with self.assertRaises(
             bot.LegacyBotDisabledError
         ):
-
             bot.reset_state()
 
     def test_legacy_wallet_write_forbidden(self):
-
         import bot
 
         with self.assertRaises(
             bot.LegacyBotDisabledError
         ):
-
-            bot.save_state(
-                mock_wallet()
-            )
+            bot.save_state(mock_wallet())
 
     def test_legacy_local_write_forbidden(self):
-
         import bot
 
         with self.assertRaises(
             bot.LegacyBotDisabledError
         ):
-
-            bot.save_json(
-                "mock.json",
-                {},
-            )
+            bot.save_json("mock.json", {})
 
     def test_legacy_trading_disabled(self):
-
         import bot
 
-        result = bot.run_paper_cycle(
-            {},
-            None,
-        )
+        result = bot.run_paper_cycle({}, None)
 
-        self.assertFalse(
-            result["saved"]
-        )
+        self.assertFalse(result["saved"])
 
         self.assertEqual(
             result["status"],
@@ -1539,7 +1328,6 @@ class LegacyBotTests(OfflineTestCase):
         )
 
     def test_legacy_mock_cloud_read(self):
-
         import bot
         import storage
 
@@ -1564,7 +1352,6 @@ class LegacyBotTests(OfflineTestCase):
 class StorageDiagnosticsTests(OfflineTestCase):
 
     def load_page(self):
-
         import streamlit
 
         ui = MagicMock()
@@ -1572,21 +1359,14 @@ class StorageDiagnosticsTests(OfflineTestCase):
         ui.button.return_value = False
 
         ui.columns.return_value = [
-
             MagicMock(),
-
             MagicMock(),
-
         ]
 
         path = (
-
             Path(__file__).resolve().parent
-
             / "pages"
-
             / "99_Storage_Test.py"
-
         )
 
         spec = importlib.util.spec_from_file_location(
@@ -1602,15 +1382,11 @@ class StorageDiagnosticsTests(OfflineTestCase):
             "sys.modules",
             {"streamlit": ui},
         ):
-
-            spec.loader.exec_module(
-                module
-            )
+            spec.loader.exec_module(module)
 
         return module
 
     def test_diagnostics_configuration(self):
-
         page = self.load_page()
 
         self.assertTrue(
@@ -1624,7 +1400,6 @@ class StorageDiagnosticsTests(OfflineTestCase):
         )
 
     def test_diagnostics_wallet_valid(self):
-
         page = self.load_page()
 
         self.mock(
@@ -1633,16 +1408,12 @@ class StorageDiagnosticsTests(OfflineTestCase):
             return_value=mock_wallet(),
         )
 
-        self.assertTrue(
-            page.check_wallet()
-        )
+        self.assertTrue(page.check_wallet())
 
     def test_diagnostics_negative_balance(self):
-
         page = self.load_page()
 
         wallet = mock_wallet()
-
         wallet["balance"] = Decimal("-1")
 
         self.mock(
@@ -1652,11 +1423,9 @@ class StorageDiagnosticsTests(OfflineTestCase):
         )
 
         with self.assertRaises(RuntimeError):
-
             page.check_wallet()
 
     def test_diagnostics_market_blocked(self):
-
         page = self.load_page()
 
         self.mock(
@@ -1670,16 +1439,10 @@ class StorageDiagnosticsTests(OfflineTestCase):
 
         result = page.check_market_safety()
 
-        self.assertTrue(
-            result["blocked"]
-        )
-
-        self.assertFalse(
-            result["ready"]
-        )
+        self.assertTrue(result["blocked"])
+        self.assertFalse(result["ready"])
 
     def test_diagnostics_request_lock(self):
-
         page = self.load_page()
 
         self.mock(
@@ -1693,48 +1456,31 @@ class StorageDiagnosticsTests(OfflineTestCase):
 
         result = page.check_market_safety()
 
-        self.assertTrue(
-            result["request_locked"]
-        )
-
-        self.assertFalse(
-            result["ready"]
-        )
+        self.assertTrue(result["request_locked"])
+        self.assertFalse(result["ready"])
 
     def test_diagnostics_engine_pending(self):
-
         page = self.load_page()
 
         self.mock(
             page,
             "load_safety",
             return_value=mock_safety(
-
                 halted=True,
-
                 halt_reason="PENDING_COMMIT",
-
                 pending_event_id="MOCK-EVENT",
-
                 pending_event={
                     "p_event_id": "MOCK-EVENT"
                 },
-
             ),
         )
 
         result = page.check_engine_safety()
 
-        self.assertTrue(
-            result["pending"]
-        )
-
-        self.assertFalse(
-            result["ready"]
-        )
+        self.assertTrue(result["pending"])
+        self.assertFalse(result["ready"])
 
     def test_diagnostics_invalid_engine_record(self):
-
         page = self.load_page()
 
         self.mock(
@@ -1746,7 +1492,6 @@ class StorageDiagnosticsTests(OfflineTestCase):
         )
 
         with self.assertRaises(RuntimeError):
-
             page.check_engine_safety()
 
 
@@ -1757,7 +1502,6 @@ class StorageDiagnosticsTests(OfflineTestCase):
 class FinancialSafetyTests(OfflineTestCase):
 
     def test_unconfirmed_commit_retains_lock(self):
-
         import engine_safety as es
 
         self.enable_mock_writes()
@@ -1789,7 +1533,6 @@ class FinancialSafetyTests(OfflineTestCase):
         )
 
         with self.assertRaises(RuntimeError):
-
             es.protected_commit(
                 {"p_event_id": "MOCK-EVENT"},
                 enable_write=True,
@@ -1798,7 +1541,6 @@ class FinancialSafetyTests(OfflineTestCase):
         release.assert_not_called()
 
     def test_rejected_reservation_prevents_commit(self):
-
         import engine_safety as es
 
         self.enable_mock_writes()
@@ -1821,7 +1563,6 @@ class FinancialSafetyTests(OfflineTestCase):
         )
 
         with self.assertRaises(RuntimeError):
-
             es.protected_commit(
                 {"p_event_id": "MOCK-EVENT"},
                 enable_write=True,
@@ -1830,7 +1571,6 @@ class FinancialSafetyTests(OfflineTestCase):
         commit.assert_not_called()
 
     def test_confirmed_mock_commit_releases_lock(self):
-
         import engine_safety as es
 
         self.enable_mock_writes()
@@ -1867,9 +1607,7 @@ class FinancialSafetyTests(OfflineTestCase):
             enable_write=True,
         )
 
-        self.assertTrue(
-            result["saved"]
-        )
+        self.assertTrue(result["saved"])
 
         release.assert_called_once_with(
             "MOCK-EVENT",
@@ -1882,7 +1620,4 @@ class FinancialSafetyTests(OfflineTestCase):
 # ==========================================
 
 if __name__ == "__main__":
-
-    unittest.main(
-        verbosity=2
-    )
+    unittest.main(verbosity=2)
