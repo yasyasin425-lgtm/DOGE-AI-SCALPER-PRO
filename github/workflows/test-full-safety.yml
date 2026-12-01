@@ -1,0 +1,188 @@
+name: Test Full Offline Safety
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-full-offline-safety
+  cancel-in-progress: false
+
+jobs:
+
+  full-safety-tests:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 15
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      SUPABASE_URL: ""
+      SUPABASE_SERVICE_ROLE_KEY: ""
+      DOGE_PAPER_ACTIVATION: ""
+      DOGE_MARKET_START: ""
+
+    steps:
+
+      # ====================================
+      # 1. CHECKOUT PROJECT
+      # ====================================
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # ====================================
+      # 2. PYTHON ENVIRONMENT
+      # ====================================
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # ====================================
+      # 3. INSTALL DEPENDENCIES
+      # ====================================
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # ====================================
+      # 4. VALIDATE DEFAULT SAFETY
+      # ====================================
+
+      - name: Verify default safety settings
+        run: |
+          python - <<'PY'
+          import config
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("PAPER TRADING: ENABLED")
+          print("LIVE TRADING: DISABLED")
+          print("ENGINE: DISABLED")
+          print("DATABASE WRITES: DISABLED")
+          print("DEFAULT SAFETY: PASSED")
+          PY
+
+      # ====================================
+      # 5. COMPILE PROJECT FILES
+      # ====================================
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile \
+            config.py \
+            storage.py \
+            storage_fast.py \
+            market_safety.py \
+            market_connection.py \
+            strategy.py \
+            execution.py \
+            exit_monitor.py \
+            engine.py \
+            engine_v7.py \
+            engine_v8.py \
+            engine_v9.py \
+            engine_v10.py \
+            engine_safety.py \
+            cloud_writer.py \
+            commit_recovery.py \
+            paper_engine.py \
+            paper_engine_v3.py \
+            activation.py \
+            shutdown_guard.py \
+            recovery.py \
+            runner.py \
+            render_server.py \
+            bot.py \
+            app.py \
+            pages/99_Storage_Test.py \
+            test_full_safety.py \
+            test_market_safety.py \
+            test_commit_recovery.py
+
+          echo "PYTHON SYNTAX: PASSED"
+
+      # ====================================
+      # 6. FULL OFFLINE SAFETY TESTS
+      # ====================================
+
+      - name: Run 53 full safety tests
+        run: |
+          python -m unittest test_full_safety -v
+
+      # ====================================
+      # 7. MARKET SAFETY REGRESSION
+      # ====================================
+
+      - name: Run market safety regression
+        run: |
+          python -m unittest test_market_safety -v
+
+      # ====================================
+      # 8. FINANCIAL COMMIT REGRESSION
+      # ====================================
+
+      - name: Run commit recovery regression
+        run: |
+          python -m unittest test_commit_recovery -v
+
+      # ====================================
+      # 9. FINAL SAFETY VERIFICATION
+      # ====================================
+
+      - name: Verify final safety settings
+        run: |
+          python - <<'PY'
+          import config
+
+          assert config.PAPER_TRADING is True
+          assert config.LIVE_TRADING is False
+          assert config.ENGINE_ENABLED is False
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("FINAL CONFIGURATION: SAFE")
+          PY
+
+      # ====================================
+      # 10. FINAL REPORT
+      # ====================================
+
+      - name: Full safety success report
+        if: success()
+        run: |
+          echo "========================================"
+          echo "DOGE AI SCALPER PRO"
+          echo "FULL OFFLINE SAFETY TESTS"
+          echo "========================================"
+          echo "PYTHON SYNTAX: PASSED"
+          echo "FULL SAFETY TESTS: PASSED"
+          echo "MARKET SAFETY REGRESSION: PASSED"
+          echo "COMMIT RECOVERY REGRESSION: PASSED"
+          echo "DEFAULT CONFIGURATION: SAFE"
+          echo "LIVE TRADING: DISABLED"
+          echo "DATABASE WRITE CONFIG: DISABLED"
+          echo "ACTIVATION: NOT REQUESTED"
+          echo "FULL OFFLINE SAFETY: SUCCESS"
+          echo "========================================"
+
+      - name: Safety failure report
+        if: failure()
+        run: |
+          echo "========================================"
+          echo "FULL OFFLINE SAFETY: FAILED"
+          echo "MANUAL REVIEW REQUIRED"
+          echo "DO NOT ACTIVATE ENGINE"
+          echo "DO NOT REMOVE MARKET LOCK"
+          echo "========================================"
