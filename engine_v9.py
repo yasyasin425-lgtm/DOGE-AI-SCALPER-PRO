@@ -1,57 +1,257 @@
-
 """
-DOGE AI SCALPER PRO V9.0
+DOGE AI SCALPER PRO V9.1
 Persistent Safety Engine
+Legacy Engine Lock
+V10 Compatibility
+Market Safety Integration
 PAPER TRADING ONLY
+LIVE TRADING FORBIDDEN
 """
 
 import config
 
-from copy import deepcopy
-
-from storage import (
-    load_state_exact,
-    load_signal_history,
-    load_last_engine_candle,
-)
-
-from engine import validate_wallet
-
-from engine_v7 import (
-    validate_mode,
-    validate_precision,
-    prepare_cycle,
-    verify_read_only,
-)
+from engine_v7 import validate_mode
 
 from engine_safety import (
     load_safety,
     verify_engine_ready,
-    protected_commit,
     recover_pending_event,
+)
+
+from market_connection import (
+    MarketCooldownError,
+    connection_status,
 )
 
 
 # ==========================================
-# 1. STARTUP SAFETY
+# 1. SETTINGS
+# ==========================================
+
+VERSION = "9.1"
+
+LEGACY_ENGINE_ENABLED = False
+
+
+# ==========================================
+# 2. MARKET SAFETY
+# ==========================================
+
+def verify_market_safety():
+
+    try:
+
+        status = connection_status()
+
+    except Exception as error:
+
+        raise MarketCooldownError(
+            "Market safety status unavailable."
+        ) from error
+
+    if not isinstance(status, dict):
+
+        raise MarketCooldownError(
+            "Invalid market safety response."
+        )
+
+    if status.get("provider") != "Binance":
+
+        raise MarketCooldownError(
+            "Unexpected market provider."
+        )
+
+    if status.get("persistent_safety") is not True:
+
+        raise MarketCooldownError(
+            "Persistent market safety unavailable."
+        )
+
+    if status.get("blocked") is not False:
+
+        raise MarketCooldownError(
+            "Persistent market lock active."
+        )
+
+    if status.get("local_halt") is not False:
+
+        raise MarketCooldownError(
+            "Local market halt active."
+        )
+
+    remaining = status.get(
+        "remaining_seconds"
+    )
+
+    if (
+        type(remaining) is not int
+        or remaining != 0
+    ):
+
+        raise MarketCooldownError(
+            "Market cooldown active or uncertain."
+        )
+
+    return True
+
+
+# ==========================================
+# 3. VALIDATE CLOUD SAFETY
+# ==========================================
+
+def validate_safety_record(safety):
+
+    if not isinstance(safety, dict):
+
+        raise RuntimeError(
+            "Invalid cloud safety record."
+        )
+
+    required = {
+
+        "halted",
+
+        "halt_reason",
+
+        "pending_event_id",
+
+        "pending_event",
+
+    }
+
+    if not required.issubset(safety):
+
+        raise RuntimeError(
+            "Incomplete cloud safety record."
+        )
+
+    if type(safety["halted"]) is not bool:
+
+        raise RuntimeError(
+            "Invalid cloud halt status."
+        )
+
+    pending_id = safety.get(
+        "pending_event_id"
+    )
+
+    pending_event = safety.get(
+        "pending_event"
+    )
+
+    if safety["halted"] is False:
+
+        if pending_id is not None:
+
+            raise RuntimeError(
+                "Unexpected pending event."
+            )
+
+        if pending_event is not None:
+
+            raise RuntimeError(
+                "Unexpected pending commit."
+            )
+
+    elif safety.get("halt_reason") == "PENDING_COMMIT":
+
+        if not pending_id:
+
+            raise RuntimeError(
+                "Pending event ID missing."
+            )
+
+        if not isinstance(pending_event, dict):
+
+            raise RuntimeError(
+                "Pending event payload missing."
+            )
+
+    return safety
+
+
+# ==========================================
+# 4. STARTUP SAFETY
+# REQUIRED BY ENGINE V10
 # ==========================================
 
 def startup_safety(*, enable_write=False):
 
     validate_mode()
 
+    if type(enable_write) is not bool:
+
+        raise RuntimeError(
+            "Invalid write permission."
+        )
+
+    if config.PAPER_TRADING is not True:
+
+        raise RuntimeError(
+            "Paper trading required."
+        )
+
+    if config.LIVE_TRADING is not False:
+
+        raise RuntimeError(
+            "Live trading forbidden."
+        )
+
+    if config.ENGINE_ENABLED is not enable_write:
+
+        raise RuntimeError(
+            "Engine permission mismatch."
+        )
+
+    if config.ENABLE_DATABASE_WRITES is not enable_write:
+
+        raise RuntimeError(
+            "Database write permission mismatch."
+        )
+
+    # Verify persistent market protection
+    # before any engine cycle.
+
+    verify_market_safety()
+
     safety = load_safety()
+
+    validate_safety_record(safety)
+
+
+    # ======================================
+    # 5. DRY RUN MODE
+    # ======================================
 
     if not config.ENGINE_ENABLED:
 
-        print("Startup mode: DRY RUN")
+        print(
+            "Startup mode: DRY RUN",
+            flush=True,
+        )
 
         print(
             "Persistent lock:",
             safety["halted"],
+            flush=True,
+        )
+
+        print(
+            "Market safety: VERIFIED",
+            flush=True,
+        )
+
+        print(
+            "Database writes: DISABLED",
+            flush=True,
         )
 
         return safety
+
+
+    # ======================================
+    # 6. PROTECTED PAPER MODE
+    # ======================================
 
     if enable_write is not True:
 
@@ -67,218 +267,153 @@ def startup_safety(*, enable_write=False):
                 "Engine halted. Manual review required."
             )
 
-        print("Pending operation detected.")
+        print(
+            "Pending operation detected.",
+            flush=True,
+        )
+
+        # Automatic pending recovery must not
+        # proceed while market safety is blocked.
+
+        verify_market_safety()
 
         result = recover_pending_event(
             enable_write=True
         )
 
+        if not isinstance(result, dict):
+
+            raise RuntimeError(
+                "Invalid pending recovery result."
+            )
+
+        if result.get("status") not in {
+
+            "PENDING_COMMIT_RECOVERED",
+
+            "ENGINE_READY",
+
+        }:
+
+            raise RuntimeError(
+                "Pending recovery not confirmed."
+            )
+
         print(
             "Recovery status:",
             result["status"],
+            flush=True,
         )
+
+
+    # ======================================
+    # 7. FINAL STARTUP VERIFICATION
+    # ======================================
 
     verify_engine_ready()
 
-    return load_safety()
+    confirmed_safety = load_safety()
+
+    validate_safety_record(
+        confirmed_safety
+    )
+
+    if confirmed_safety["halted"] is not False:
+
+        raise RuntimeError(
+            "Engine safety lock remains active."
+        )
+
+    if confirmed_safety.get("pending_event_id") is not None:
+
+        raise RuntimeError(
+            "Pending event remains active."
+        )
+
+    if confirmed_safety.get("pending_event") is not None:
+
+        raise RuntimeError(
+            "Pending commit remains active."
+        )
+
+    verify_market_safety()
+
+    print(
+        "Startup mode: PAPER TRADING",
+        flush=True,
+    )
+
+    print(
+        "Persistent safety: VERIFIED",
+        flush=True,
+    )
+
+    print(
+        "Market safety: VERIFIED",
+        flush=True,
+    )
+
+    print(
+        "Live trading: DISABLED",
+        flush=True,
+    )
+
+    return confirmed_safety
 
 
 # ==========================================
-# 2. ENGINE CYCLE
+# 8. LEGACY ENGINE LOCK
 # ==========================================
 
 def main(*, enable_write=False):
 
-    print("=" * 45)
+    print("=" * 45, flush=True)
 
-    print("DOGE AI SCALPER PRO V9.0")
-
-    print("Mode: PAPER TRADING")
-
-    print("Live trading: DISABLED")
-
-    print("=" * 45)
-
-    original_safety = startup_safety(
-        enable_write=enable_write
+    print(
+        "DOGE AI SCALPER PRO V" + VERSION,
+        flush=True,
     )
 
-    original_state = load_state_exact()
-
-    original_history = load_signal_history(
-        exact=True
+    print(
+        "LEGACY ENGINE: DISABLED",
+        flush=True,
     )
 
-    checkpoint = load_last_engine_candle()
-
-    validate_wallet(original_state)
-
-    state_backup = deepcopy(
-        original_state
+    print(
+        "ACTIVE ENGINE: V10",
+        flush=True,
     )
 
-    history_backup = deepcopy(
-        original_history
+    print(
+        "STARTUP SAFETY MODULE: AVAILABLE",
+        flush=True,
     )
 
-    safety_backup = deepcopy(
-        original_safety
+    print(
+        "BINANCE REQUESTS: NONE",
+        flush=True,
     )
 
-
-    # Prepare market or exit cycle
-
-    event = prepare_cycle(
-
-        original_state,
-
-        original_history,
-
-        checkpoint,
-
+    print(
+        "DATABASE WRITES: NONE",
+        flush=True,
     )
 
-
-    # Protect original data
-
-    if original_state != state_backup:
-
-        raise RuntimeError(
-            "Original wallet modified."
-        )
-
-    if original_history != history_backup:
-
-        raise RuntimeError(
-            "Original signals modified."
-        )
-
-
-    # Validate prepared event
-
-    if event is not None:
-
-        validate_wallet(
-            event["p_state"]
-        )
-
-        validate_precision(event)
-
-        print(
-            "Prepared event:",
-            event["p_event_type"],
-        )
-
-    else:
-
-        print("No event required.")
-
-
-    # ======================================
-    # 3. READ-ONLY TEST MODE
-    # ======================================
-
-    if not config.ENGINE_ENABLED:
-
-        verify_read_only(
-
-            state_backup,
-
-            history_backup,
-
-            checkpoint,
-
-        )
-
-        current_safety = load_safety()
-
-        if current_safety != safety_backup:
-
-            raise RuntimeError(
-                "Safety state changed."
-            )
-
-        print("Cloud wallet unchanged.")
-
-        print("Signal history unchanged.")
-
-        print("Persistent lock unchanged.")
-
-        print("Database writes: DISABLED")
-
-        print("Live trading: DISABLED")
-
-        print("ENGINE V9 DRY RUN PASSED")
-
-        return {
-
-            "saved": False,
-
-            "status": "DRY_RUN",
-
-        }
-
-
-    # ======================================
-    # 4. PROTECTED PAPER COMMIT
-    # ======================================
-
-    if enable_write is not True:
-
-        raise RuntimeError(
-            "Explicit write permission required."
-        )
-
-    result = protected_commit(
-
-        event,
-
-        enable_write=True,
-
+    print(
+        "LIVE TRADING: DISABLED",
+        flush=True,
     )
 
-    status = result.get("status")
+    print("=" * 45, flush=True)
 
-    if status not in {
-
-        "COMMITTED",
-
-        "RECOVERED_COMMIT",
-
-        "NO_EVENT",
-
-    }:
-
-        raise RuntimeError(
-            "Unexpected commit status."
-        )
-
-
-    # ======================================
-    # 5. FINAL VERIFICATION
-    # ======================================
-
-    confirmed_state = load_state_exact()
-
-    validate_wallet(
-        confirmed_state
+    raise RuntimeError(
+        "Legacy Engine V9 is disabled. "
+        "Use Engine V10."
     )
-
-    verify_engine_ready()
-
-    print("Commit status:", status)
-
-    print("Cloud wallet verified.")
-
-    print("Persistent safety verified.")
-
-    print("ENGINE V9 CYCLE COMPLETED")
-
-    return result
 
 
 # ==========================================
-# 6. SAFE DEFAULT ENTRY POINT
+# 9. SAFE DEFAULT ENTRY POINT
 # ==========================================
 
 if __name__ == "__main__":
