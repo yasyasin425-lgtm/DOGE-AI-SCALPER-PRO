@@ -1,0 +1,243 @@
+
+name: Test Probe Integration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-probe-integration-offline
+  cancel-in-progress: false
+
+jobs:
+
+  offline-probe-integration:
+
+    name: Offline Probe Integration Safety
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    env:
+
+      PYTHONUNBUFFERED: "1"
+
+      SUPABASE_URL: ""
+
+      SUPABASE_SERVICE_ROLE_KEY: ""
+
+      DOGE_PAPER_ACTIVATION: ""
+
+      DOGE_MARKET_START: ""
+
+    steps:
+
+      - name: Checkout repository
+
+        uses: actions/checkout@v4
+
+        with:
+
+          persist-credentials: false
+
+      - name: Setup Python
+
+        uses: actions/setup-python@v5
+
+        with:
+
+          python-version: "3.11"
+
+      - name: Install dependencies
+
+        run: |
+
+          python -m pip install --upgrade pip
+
+          pip install -r requirements.txt
+
+      - name: Verify initial safety configuration
+
+        run: |
+
+          python - <<'PY'
+
+          import config
+
+          assert config.PAPER_TRADING is True
+
+          assert config.LIVE_TRADING is False
+
+          assert config.ENGINE_ENABLED is False
+
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          print("INITIAL CONFIGURATION: SAFE")
+
+          print("PAPER TRADING: ENABLED")
+
+          print("LIVE TRADING: DISABLED")
+
+          print("ENGINE: DISABLED")
+
+          print("FINANCIAL WRITES: DISABLED")
+
+          PY
+
+      - name: Validate Python syntax
+
+        run: |
+
+          python -m py_compile \
+            config.py \
+            storage.py \
+            market_safety.py \
+            market_connection.py \
+            market_probe.py \
+            probe_storage.py \
+            probe_controller.py \
+            test_probe_integration.py
+
+          echo "PYTHON SYNTAX: SUCCESS"
+
+      - name: Run 30 offline integration tests
+
+        run: |
+
+          python - <<'PY'
+
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "test_probe_integration"
+          )
+
+          count = suite.countTestCases()
+
+          if count != 30:
+
+              raise RuntimeError(
+                  f"Expected 30 tests, found {count}"
+              )
+
+          result = unittest.TextTestRunner(
+              verbosity=2
+          ).run(suite)
+
+          if not result.wasSuccessful():
+
+              raise SystemExit(1)
+
+          if result.testsRun != 30:
+
+              raise SystemExit(
+                  "Incomplete test execution"
+              )
+
+          if result.skipped or result.expectedFailures:
+
+              raise SystemExit(
+                  "Skipped or expected failures detected"
+              )
+
+          print("PROBE INTEGRATION: 30/30 PASSED")
+
+          PY
+
+      - name: Verify final safety configuration
+
+        if: always()
+
+        run: |
+
+          python - <<'PY'
+
+          import config
+          import market_probe
+          import probe_storage
+          import probe_controller
+
+          assert config.PAPER_TRADING is True
+
+          assert config.LIVE_TRADING is False
+
+          assert config.ENGINE_ENABLED is False
+
+          assert config.ENABLE_DATABASE_WRITES is False
+
+          assert market_probe.validate_configuration()
+
+          assert probe_storage.validate_configuration()
+
+          assert probe_controller.validate_configuration()
+
+          for status in (
+
+              market_probe.probe_status(),
+
+              probe_storage.storage_status(),
+
+              probe_controller.controller_status(),
+
+          ):
+
+              assert status["real_market_enabled"] is False
+
+              assert status["real_database_enabled"] is False
+
+              assert status["financial_writes"] is False
+
+              assert status["automatic_retries"] is False
+
+              assert status["market_lock_required"] is True
+
+          print("FINAL CONFIGURATION: SAFE")
+
+          print("REAL MARKET ACCESS: DISABLED")
+
+          print("REAL DATABASE ACCESS: DISABLED")
+
+          print("FINANCIAL WRITES: DISABLED")
+
+          print("AUTOMATIC RETRIES: DISABLED")
+
+          PY
+
+      - name: Final success report
+
+        if: success()
+
+        run: |
+
+          echo "========================================"
+
+          echo "DOGE AI SCALPER PRO"
+
+          echo "PROBE INTEGRATION: SUCCESS"
+
+          echo "30/30 OFFLINE TESTS PASSED"
+
+          echo "KEEP MARKET LOCK ACTIVE"
+
+          echo "KEEP ENGINE DISABLED"
+
+          echo "========================================"
+
+      - name: Failure report
+
+        if: failure()
+
+        run: |
+
+          echo "PROBE INTEGRATION: FAILED"
+
+          echo "MANUAL REVIEW REQUIRED"
+
+          echo "DO NOT ACTIVATE ENGINE"
+
+          echo "DO NOT UNLOCK MARKET"
+
+          exit 1
