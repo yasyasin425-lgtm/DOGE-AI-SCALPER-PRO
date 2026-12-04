@@ -1,0 +1,93 @@
+
+name: Test Probe Database Connection
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: "Enter ALLOW_ONE_AUTH_TEST"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-probe-db-auth-test
+  cancel-in-progress: false
+
+jobs:
+
+  isolated-authentication-test:
+
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.approval == 'ALLOW_ONE_AUTH_TEST'
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 5
+
+    environment:
+      name: doge-probe-test
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      SUPABASE_URL: ""
+      SUPABASE_SERVICE_ROLE_KEY: ""
+      DOGE_PAPER_ACTIVATION: ""
+      DOGE_MARKET_START: ""
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install isolated database driver
+        run: |
+          python -m pip install \
+            --disable-pip-version-check \
+            "psycopg[binary]==3.2.9"
+
+      - name: Validate Python syntax
+        run: |
+          python -m py_compile \
+            test_probe_db_connection.py
+
+      - name: Verify safety configuration
+        run: |
+          python - <<'PY'
+          import test_probe_db_connection as test
+
+          assert test.REAL_MARKET_ENABLED is False
+          assert test.LIVE_TRADING_ENABLED is False
+          assert test.FINANCIAL_WRITES_ENABLED is False
+          assert test.AUTOMATIC_RETRIES is False
+
+          print("SAFETY_CONFIGURATION_OK")
+          PY
+
+      - name: Execute isolated TLS authentication test
+        timeout-minutes: 2
+        env:
+          DOGE_PROBE_DB_PASSWORD: ${{ secrets.DOGE_PROBE_DB_PASSWORD }}
+          DOGE_DB_TEST_APPROVAL: ${{ inputs.approval }}
+        run: |
+          python -u test_probe_db_connection.py
+
+      - name: Final safety report
+        if: always()
+        run: |
+          echo "ISOLATED AUTHENTICATION TEST FINISHED"
+          echo "TRADING ENGINE NOT STARTED"
+          echo "NO AUTOMATIC RETRY CONFIGURED"
+          echo "DATABASE ACCESS MUST BE RELOCKED"
