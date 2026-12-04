@@ -2,9 +2,9 @@
 name: Test Probe Database Connection
 
 # DOGE AI SCALPER PRO
-# Protected Authentication Workflow V1.3
-# Verified dependency hashes
-# Real authentication remains hard locked
+# Protected Authentication Workflow V1.4
+# Offline and isolated PostgreSQL integration
+# Production authentication remains hard locked
 
 on:
   workflow_dispatch:
@@ -16,6 +16,7 @@ on:
         type: choice
         options:
           - OFFLINE_PREFLIGHT
+          - LOCAL_INTEGRATION
           - APPROVAL_ONLY
           - AUTH_TEST
 
@@ -36,7 +37,6 @@ jobs:
   validate-request:
 
     runs-on: ubuntu-24.04
-
     timeout-minutes: 2
 
     env:
@@ -52,30 +52,21 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$REQUEST_EVENT" != "workflow_dispatch" ]]; then
-            echo "INVALID_EVENT"
-            exit 1
-          fi
-
-          if [[ "$REQUEST_REF" != "refs/heads/main" ]]; then
-            echo "INVALID_BRANCH"
-            exit 1
-          fi
+          test "$REQUEST_EVENT" = "workflow_dispatch"
+          test "$REQUEST_REF" = "refs/heads/main"
 
           case "$REQUEST_MODE" in
 
             OFFLINE_PREFLIGHT)
-              if [[ "$REQUEST_APPROVAL" != "ALLOW_OFFLINE_PREFLIGHT" ]]; then
-                echo "INVALID_APPROVAL_CODE"
-                exit 1
-              fi
+              test "$REQUEST_APPROVAL" = "ALLOW_OFFLINE_PREFLIGHT"
+              ;;
+
+            LOCAL_INTEGRATION)
+              test "$REQUEST_APPROVAL" = "ALLOW_LOCAL_INTEGRATION"
               ;;
 
             APPROVAL_ONLY)
-              if [[ "$REQUEST_APPROVAL" != "ALLOW_APPROVAL_TEST" ]]; then
-                echo "INVALID_APPROVAL_CODE"
-                exit 1
-              fi
+              test "$REQUEST_APPROVAL" = "ALLOW_APPROVAL_TEST"
               ;;
 
             AUTH_TEST)
@@ -102,12 +93,13 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      inputs.mode == 'OFFLINE_PREFLIGHT' &&
-      inputs.approval == 'ALLOW_OFFLINE_PREFLIGHT'
+      (
+        inputs.mode == 'OFFLINE_PREFLIGHT' ||
+        inputs.mode == 'LOCAL_INTEGRATION'
+      )
 
     runs-on: ubuntu-24.04
-
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     env:
       PYTHONUNBUFFERED: "1"
@@ -286,18 +278,9 @@ jobs:
             exit 1
           fi
 
-          if ! grep -qi \
-            "DO NOT MATCH THE HASHES" "$LOG"
-          then
-            echo "UNEXPECTED_REJECTION_REASON"
-            cat "$LOG"
-            exit 1
-          fi
+          grep -qi "DO NOT MATCH THE HASHES" "$LOG"
 
-          if [[ -n "$(find "$RUNNER_TEMP/doge-rejected-wheels" -type f -print -quit)" ]]; then
-            echo "SECURITY_FAILURE_REJECTED_FILE_PRESENT"
-            exit 1
-          fi
+          test -z "$(find "$RUNNER_TEMP/doge-rejected-wheels" -type f -print -quit)"
 
           echo "INVALID_HASH_REJECTED"
           echo "NEGATIVE_HASH_TEST_SUCCESS"
@@ -357,10 +340,9 @@ jobs:
 
           print("BINARY_DRIVER_VERIFIED")
           print("INSTALLED_DEPENDENCIES_VERIFIED: 3/3")
-
           PY
 
-      - name: Validate Python syntax
+      - name: Validate Python syntax and version
         shell: bash
         run: |
           set -euo pipefail
@@ -369,9 +351,50 @@ jobs:
             -I -m py_compile \
             "$RUNNER_TEMP/doge-auth-test/test_probe_db_connection.py"
 
+          "$RUNNER_TEMP/doge-auth-venv/bin/python" \
+            -I - <<'PY'
+          import ast
+          import os
+          import pathlib
+
+          path = (
+              pathlib.Path(os.environ["RUNNER_TEMP"])
+              / "doge-auth-test"
+              / "test_probe_db_connection.py"
+          )
+
+          tree = ast.parse(
+              path.read_text(encoding="utf-8")
+          )
+
+          values = {}
+
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name):
+                          if isinstance(node.value, ast.Constant):
+                              values[target.id] = node.value.value
+
+          assert values["VERSION"] == "1.4"
+          assert values["EXPECTED_TEST_COUNT"] == 40
+
+          for flag in (
+              "REAL_AUTH_ENABLED",
+              "RELOCK_MECHANISM_VERIFIED",
+              "REAL_MARKET_ENABLED",
+              "LIVE_TRADING_ENABLED",
+              "FINANCIAL_WRITES_ENABLED",
+              "AUTOMATIC_RETRIES",
+          ):
+              assert values[flag] is False
+
+          print("PYTHON_V1_4_CONFIGURATION_VERIFIED")
+          PY
+
           echo "PYTHON_SYNTAX_VALID"
 
-      - name: Run ten offline preflight tests
+      - name: Run forty offline preflight tests
         shell: bash
         timeout-minutes: 2
         working-directory: ${{ runner.temp }}/doge-auth-test
@@ -387,13 +410,512 @@ jobs:
         if: success()
         shell: bash
         run: |
-          echo "WORKFLOW_VERSION: 1.3"
+          echo "WORKFLOW_VERSION: 1.4"
           echo "DEPENDENCY_HASH_ENFORCEMENT_SUCCESS"
           echo "NEGATIVE_HASH_TEST_SUCCESS"
           echo "OFFLINE_PREFLIGHT_COMPLETED"
           echo "AUTHENTICATION_REMAINS_LOCKED"
           echo "TRADING_ENGINE_NOT_STARTED"
           echo "OFFLINE_WORKFLOW_SUCCESS"
+
+      - name: Start isolated PostgreSQL 17
+        if: inputs.mode == 'LOCAL_INTEGRATION'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+
+          docker pull postgres:17
+
+          docker run -d \
+            --name doge-local-postgres \
+            --network none \
+            -e POSTGRES_PASSWORD=LOCAL_ADMIN_TEST_ONLY \
+            postgres:17
+
+          for attempt in $(seq 1 60); do
+
+            if docker exec doge-local-postgres \
+              pg_isready -U postgres -d postgres
+            then
+              break
+            fi
+
+            sleep 1
+
+          done
+
+          docker exec doge-local-postgres \
+            pg_isready -U postgres -d postgres
+
+          test "$(docker inspect \
+            --format '{{.HostConfig.NetworkMode}}' \
+            doge-local-postgres)" = "none"
+
+          echo "LOCAL_POSTGRESQL_READY"
+          echo "CONTAINER_NETWORK_DISABLED"
+
+      - name: Prepare isolated PostgreSQL roles and fixtures
+        if: inputs.mode == 'LOCAL_INTEGRATION'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker exec -i doge-local-postgres \
+            psql -X -v ON_ERROR_STOP=1 \
+            -U postgres -d postgres <<'SQL'
+
+          CREATE ROLE anon NOLOGIN;
+          CREATE ROLE authenticated NOLOGIN;
+          CREATE ROLE authenticator NOLOGIN;
+          CREATE ROLE service_role NOLOGIN;
+
+          CREATE ROLE doge_probe_login
+              LOGIN
+              NOSUPERUSER
+              NOCREATEDB
+              NOCREATEROLE
+              NOINHERIT
+              NOREPLICATION
+              NOBYPASSRLS
+              CONNECTION LIMIT 1
+              PASSWORD 'LOCAL_PROBE_TEST_ONLY';
+
+          CREATE ROLE doge_probe_worker
+              NOLOGIN
+              NOSUPERUSER
+              NOCREATEDB
+              NOCREATEROLE
+              NOINHERIT
+              NOREPLICATION
+              NOBYPASSRLS
+              CONNECTION LIMIT 0;
+
+          GRANT doge_probe_worker
+          TO doge_probe_login
+          WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
+
+          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+
+          CREATE TABLE public.bot_state (
+              id integer PRIMARY KEY,
+              state jsonb NOT NULL
+          );
+
+          INSERT INTO public.bot_state
+          VALUES (
+              1,
+              '{"fixture":true,"balance":100}'::jsonb
+          );
+
+          CREATE TABLE public.market_safety (
+              id integer PRIMARY KEY
+          );
+
+          CREATE TABLE public.market_probe_safety (
+              id integer PRIMARY KEY
+          );
+
+          CREATE TABLE public.engine_safety (
+              id integer PRIMARY KEY
+          );
+
+          CREATE TABLE public.engine_events (
+              id integer PRIMARY KEY
+          );
+
+          CREATE TABLE public.engine_cycles (
+              id integer PRIMARY KEY
+          );
+
+          CREATE TABLE public.signal_history (
+              id integer PRIMARY KEY
+          );
+
+          CREATE FUNCTION public.grant_market_probe()
+          RETURNS uuid
+          LANGUAGE sql
+          AS $$ SELECT NULL::uuid $$;
+
+          CREATE FUNCTION public.consume_market_probe(uuid)
+          RETURNS boolean
+          LANGUAGE sql
+          AS $$ SELECT false $$;
+
+          CREATE FUNCTION public.finish_market_probe(
+              uuid, integer, bigint, text
+          )
+          RETURNS boolean
+          LANGUAGE sql
+          AS $$ SELECT false $$;
+
+          CREATE FUNCTION public.revoke_market_probe()
+          RETURNS boolean
+          LANGUAGE sql
+          AS $$ SELECT false $$;
+
+          REVOKE ALL ON ALL TABLES
+          IN SCHEMA public FROM PUBLIC;
+
+          REVOKE ALL ON ALL FUNCTIONS
+          IN SCHEMA public FROM PUBLIC;
+
+          CREATE SCHEMA isolated_extension;
+
+          REVOKE ALL ON SCHEMA
+              isolated_extension FROM PUBLIC;
+
+          CREATE FUNCTION isolated_extension.example()
+          RETURNS integer
+          LANGUAGE sql
+          AS $$ SELECT 1 $$;
+
+          GRANT EXECUTE ON FUNCTION
+              isolated_extension.example()
+          TO PUBLIC;
+
+          CREATE TABLE isolated_extension.example_table (
+              id integer
+          );
+
+          GRANT SELECT ON
+              isolated_extension.example_table
+          TO PUBLIC;
+
+          CREATE SEQUENCE
+              isolated_extension.example_sequence;
+
+          GRANT USAGE ON SEQUENCE
+              isolated_extension.example_sequence
+          TO PUBLIC;
+
+          SQL
+
+          echo "LOCAL_TEST_FIXTURES_CREATED"
+
+      - name: Prepare actual SQL integration runner
+        if: inputs.mode == 'LOCAL_INTEGRATION'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/doge-auth-test/local_integration.py" <<'PY'
+
+          import importlib.util
+          import json
+          import pathlib
+          import subprocess
+          import sys
+
+          import psycopg
+
+          source = (
+              pathlib.Path(__file__).resolve().parent
+              / "test_probe_db_connection.py"
+          )
+
+          spec = importlib.util.spec_from_file_location(
+              "doge_auth_test",
+              source,
+          )
+
+          module = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = module
+          spec.loader.exec_module(module)
+
+          module.validate_configuration()
+          module.validate_environment()
+
+          # A persistent psql process executes SQL inside
+          # the network-disabled PostgreSQL container.
+          # No production endpoint is used.
+
+          class LocalCursor:
+
+              def __init__(self):
+
+                  self.process = subprocess.Popen(
+                      [
+                          "docker", "exec", "-i",
+                          "-e",
+                          "PGPASSWORD=LOCAL_PROBE_TEST_ONLY",
+                          "doge-local-postgres",
+                          "psql",
+                          "-X", "-q", "-A", "-t",
+                          "-h", "127.0.0.1",
+                          "-U", "doge_probe_login",
+                          "-d", "postgres",
+                          "-v", "ON_ERROR_STOP=0",
+                          "-P", "null=__NULL__",
+                      ],
+                      stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      text=True,
+                      bufsize=1,
+                  )
+
+                  self.row = None
+
+              def execute(self, query, params=None):
+
+                  query = query.strip().rstrip(";")
+
+                  if params:
+
+                      for value in params:
+
+                          if isinstance(value, bool):
+                              literal = (
+                                  "true" if value else "false"
+                              )
+
+                          elif isinstance(value, int):
+                              literal = str(value)
+
+                          elif isinstance(value, str):
+                              literal = (
+                                  "'"
+                                  + value.replace("'", "''")
+                                  + "'"
+                              )
+
+                          else:
+                              raise RuntimeError(
+                                  "UNSUPPORTED_TEST_PARAMETER"
+                              )
+
+                          query = query.replace(
+                              "%s", literal, 1
+                          )
+
+                  if "%s" in query:
+                      raise RuntimeError(
+                          "UNBOUND_TEST_PARAMETER"
+                      )
+
+                  self.process.stdin.write(
+                      query + ";\n"
+                      + "\\echo __SQL_END__ :SQLSTATE\n"
+                  )
+
+                  self.process.stdin.flush()
+
+                  lines = []
+
+                  while True:
+
+                      line = self.process.stdout.readline()
+
+                      if not line:
+                          raise RuntimeError(
+                              "LOCAL_SQL_PROCESS_STOPPED"
+                          )
+
+                      line = line.rstrip("\n")
+
+                      if line.startswith("__SQL_END__ "):
+
+                          status = line.split()[-1]
+                          break
+
+                      lines.append(line)
+
+                  if status == "42501":
+
+                      raise psycopg.errors.InsufficientPrivilege(
+                          "LOCAL_EXPECTED_PERMISSION_DENIAL"
+                      )
+
+                  if status != "00000":
+
+                      print(
+                          "LOCAL_SQL_ERROR:",
+                          status,
+                          lines,
+                      )
+
+                      raise RuntimeError(
+                          "LOCAL_SQL_EXECUTION_FAILED"
+                      )
+
+                  self.row = None
+
+                  if lines:
+
+                      values = lines[-1].split("|")
+
+                      self.row = tuple(
+                          True if value == "t"
+                          else False if value == "f"
+                          else None if value == "__NULL__"
+                          else value
+                          for value in values
+                      )
+
+              def fetchone(self):
+                  return self.row
+
+              def close(self):
+
+                  if self.process.poll() is None:
+
+                      try:
+                          self.process.stdin.write("\\q\n")
+                          self.process.stdin.flush()
+                          self.process.wait(timeout=5)
+
+                      except Exception:
+                          self.process.kill()
+                          self.process.wait(timeout=5)
+
+          cursor = LocalCursor()
+
+          try:
+
+              cursor.execute("BEGIN READ ONLY")
+
+              cursor.execute(
+                  "SET LOCAL statement_timeout = '10s'"
+              )
+
+              cursor.execute(
+                  "SET LOCAL lock_timeout = '3s'"
+              )
+
+              cursor.execute(
+                  "SET LOCAL idle_in_transaction_session_timeout = '15s'"
+              )
+
+              cursor.execute(
+                  "SET LOCAL search_path TO ''"
+              )
+
+              module.check_database_version(cursor)
+              module.check_transaction_security(cursor)
+              module.check_identity(
+                  cursor, module.LOGIN_ROLE
+              )
+
+              module.check_role_security(
+                  cursor, module.LOGIN_ROLE
+              )
+
+              module.check_all_parent_memberships(cursor)
+              module.check_worker_membership(cursor)
+              module.check_production_permissions(cursor)
+              module.check_expanded_permissions(cursor)
+              module.check_wallet_read_denied(cursor)
+
+              cursor.execute(
+                  "SET LOCAL ROLE doge_probe_worker"
+              )
+
+              module.check_identity(
+                  cursor, module.WORKER_ROLE
+              )
+
+              module.check_transaction_security(cursor)
+
+              module.check_role_security(
+                  cursor, module.WORKER_ROLE
+              )
+
+              module.check_all_parent_memberships(cursor)
+              module.check_production_permissions(cursor)
+              module.check_expanded_permissions(cursor)
+              module.check_wallet_read_denied(cursor)
+
+              cursor.execute("RESET ROLE")
+
+              module.check_identity(
+                  cursor, module.LOGIN_ROLE
+              )
+
+              cursor.execute("ROLLBACK")
+
+              print("LOCAL_SQL_INTEGRATION_SUCCESS")
+              print("LOCAL_ROLE_SWITCH_VERIFIED")
+              print("LOCAL_PERMISSION_DENIAL_VERIFIED")
+              print("LOCAL_READ_ONLY_TRANSACTION_VERIFIED")
+
+          finally:
+
+              cursor.close()
+
+          print("LOCAL_SQL_SESSION_CLOSED")
+          print("PRODUCTION_AUTHENTICATION_REMAINS_LOCKED")
+
+          PY
+
+      - name: Execute real SQL in isolated PostgreSQL
+        if: inputs.mode == 'LOCAL_INTEGRATION'
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+
+          "$RUNNER_TEMP/doge-auth-venv/bin/python" \
+            -I -B -u \
+            "$RUNNER_TEMP/doge-auth-test/local_integration.py"
+
+      - name: Verify local fixture remained unchanged
+        if: inputs.mode == 'LOCAL_INTEGRATION'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RESULT="$(docker exec doge-local-postgres \
+            psql -X -q -A -t \
+            -v ON_ERROR_STOP=1 \
+            -U postgres -d postgres \
+            -c "SELECT count(*) = 1 AND coalesce(bool_and(state = '{\"fixture\":true,\"balance\":100}'::jsonb),false) FROM public.bot_state;")"
+
+          test "$RESULT" = "t"
+
+          echo "LOCAL_FIXTURE_UNCHANGED"
+
+      - name: Destroy isolated PostgreSQL container
+        if: always() && inputs.mode == 'LOCAL_INTEGRATION'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if docker container inspect \
+            doge-local-postgres >/dev/null 2>&1
+          then
+
+            docker rm -f -v doge-local-postgres
+
+          fi
+
+          if docker container inspect \
+            doge-local-postgres >/dev/null 2>&1
+          then
+
+            echo "LOCAL_CONTAINER_CLEANUP_FAILED"
+            exit 1
+
+          fi
+
+          echo "LOCAL_CONTAINER_REMOVED"
+
+      - name: Final local integration report
+        if: success() && inputs.mode == 'LOCAL_INTEGRATION'
+        shell: bash
+        run: |
+          echo "WORKFLOW_VERSION: 1.4"
+          echo "OFFLINE_TESTS_PASSED: 40/40"
+          echo "LOCAL_POSTGRESQL_INTEGRATION_SUCCESS"
+          echo "LOCAL_CONTAINER_CLEANUP_SUCCESS"
+          echo "PRODUCTION_DATABASE_CONNECTIONS: ZERO"
+          echo "PRODUCTION_CREDENTIALS_NOT_USED"
+          echo "PRODUCTION_TLS_TEST_NOT_PERFORMED"
+          echo "REAL_MARKET_REQUESTS: ZERO"
+          echo "FINANCIAL_WRITES: ZERO"
+          echo "AUTHENTICATION_REMAINS_LOCKED"
+          echo "TRADING_ENGINE_NOT_STARTED"
+          echo "LOCAL_INTEGRATION_WORKFLOW_SUCCESS"
 
 
   approval-only-test:
@@ -407,7 +929,6 @@ jobs:
       inputs.approval == 'ALLOW_APPROVAL_TEST'
 
     runs-on: ubuntu-24.04
-
     timeout-minutes: 2
 
     environment:
@@ -421,7 +942,7 @@ jobs:
           set -euo pipefail
 
           echo "DOGE AI SCALPER PRO"
-          echo "WORKFLOW VERSION 1.3"
+          echo "WORKFLOW VERSION 1.4"
           echo "MODE: APPROVAL_ONLY"
           echo "PROTECTED_ENVIRONMENT_JOB_STARTED"
           echo "DATABASE_PASSWORD_NOT_INJECTED"
@@ -439,12 +960,11 @@ jobs:
     needs: validate-request
 
     # HARD LOCK
-    # Real authentication remains disabled.
+    # Production authentication remains disabled.
 
     if: ${{ false }}
 
     runs-on: ubuntu-24.04
-
     timeout-minutes: 2
 
     steps:
