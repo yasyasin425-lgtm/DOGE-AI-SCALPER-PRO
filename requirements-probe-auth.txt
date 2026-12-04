@@ -1,9 +1,21 @@
 
 # DOGE AI SCALPER PRO
-# Isolated authentication dependencies V1.3
-# SHA-256 verification pending
-# Not approved for real authentication
+# Isolated authentication dependency lock V1.3
+# SHA256 verified against PyPI
+# Verification date: 2026-12-04
+# GitHub Actions run: 47405580700
+# Platform: Ubuntu 24.04 x86_64
+# Python: 3.11
+# Real authentication remains locked
 
-psycopg==3.2.9
-psycopg-binary==3.2.9
-typing-extensions==4.16.0
+--require-hashes
+--only-binary=:all:
+
+psycopg==3.2.9 \
+    --hash=sha256:01a8dadccdaac2123c916208c96e06631641c0566b22005493f09663c7a8d3b6
+
+psycopg-binary==3.2.9 \
+    --hash=sha256:f34e88940833d46108f949fdc1fcfb74d6b5ae076550cd67ab59ef47555dba95
+
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
