@@ -2,10 +2,9 @@
 """
 DOGE AI SCALPER PRO
 ISOLATED DATABASE AUTHENTICATION TEST
-Version 1.2
+Version 1.3
 
-Offline preflight supported.
-TLS certificate verification required.
+Real authentication hard locked.
 No market requests.
 No financial writes.
 No automatic retries.
@@ -13,13 +12,16 @@ No automatic retries.
 
 import os
 import sys
+import io
 import unittest
-from unittest.mock import patch
+
+from contextlib import redirect_stdout
+from unittest.mock import Mock, MagicMock, patch
 
 import psycopg
 
 
-VERSION = "1.2"
+VERSION = "1.3"
 
 HOST = "aws-1-eu-west-2.pooler.supabase.com"
 PORT = 5432
@@ -32,10 +34,13 @@ USERNAME = "doge_probe_login.lfsvkgbbulorwpsjsfbk"
 
 SSL_ROOT_CERT = "/etc/ssl/certs/ca-certificates.crt"
 
+REAL_AUTH_ENABLED = False
 REAL_MARKET_ENABLED = False
 LIVE_TRADING_ENABLED = False
 FINANCIAL_WRITES_ENABLED = False
 AUTOMATIC_RETRIES = False
+
+EXPECTED_TEST_COUNT = 25
 
 PRODUCTION_FUNCTIONS = (
     "public.consume_market_probe(uuid)",
@@ -90,7 +95,8 @@ def scalar(cursor, query, params=None):
 def validate_configuration():
 
     require(
-        REAL_MARKET_ENABLED is False
+        REAL_AUTH_ENABLED is False
+        and REAL_MARKET_ENABLED is False
         and LIVE_TRADING_ENABLED is False
         and FINANCIAL_WRITES_ENABLED is False
         and AUTOMATIC_RETRIES is False,
@@ -105,9 +111,8 @@ def validate_configuration():
     )
 
     require(
-        USERNAME == (
-            "doge_probe_login.lfsvkgbbulorwpsjsfbk"
-        ),
+        USERNAME ==
+        "doge_probe_login.lfsvkgbbulorwpsjsfbk",
         "EXPECTED_AUTHENTICATION_IDENTITY",
     )
 
@@ -138,16 +143,11 @@ def check_identity(cursor, expected_role):
         "SELECT current_user, session_user"
     )
 
-    current_role, session_role = cursor.fetchone()
+    row = cursor.fetchone()
 
     require(
-        current_role == expected_role,
-        "CURRENT_ROLE_CORRECT",
-    )
-
-    require(
-        session_role == LOGIN_ROLE,
-        "SESSION_ROLE_CORRECT",
+        row == (expected_role, LOGIN_ROLE),
+        "DATABASE_IDENTITY_CORRECT",
     )
 
 
@@ -172,7 +172,6 @@ def check_role_security(cursor, expected_role):
     )
 
     expected_login = expected_role == LOGIN_ROLE
-
     expected_limit = 1 if expected_login else 0
 
     require(
@@ -197,13 +196,13 @@ def check_role_security(cursor, expected_role):
                 cursor,
                 """
                 SELECT
-                    NOT pg_has_role(
+                    NOT pg_catalog.pg_has_role(
                         current_user, %s, 'MEMBER'
                     )
-                    AND NOT pg_has_role(
+                    AND NOT pg_catalog.pg_has_role(
                         current_user, %s, 'SET'
                     )
-                    AND NOT pg_has_role(
+                    AND NOT pg_catalog.pg_has_role(
                         current_user, %s, 'USAGE'
                     )
                 """,
@@ -211,6 +210,70 @@ def check_role_security(cursor, expected_role):
             ),
             f"PRIVILEGED_ROLE_BLOCKED:{role}",
         )
+
+    require(
+        scalar(
+            cursor,
+            """
+            SELECT NOT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_auth_members m
+                JOIN pg_catalog.pg_roles r
+                  ON r.oid = m.member
+                WHERE r.rolname = current_user
+                  AND m.admin_option
+            )
+            """,
+        ),
+        "ROLE_ADMIN_OPTION_BLOCKED",
+    )
+
+
+def check_worker_membership(cursor):
+
+    require(
+        scalar(
+            cursor,
+            """
+            SELECT
+                count(*) = 1
+                AND coalesce(
+                    bool_and(
+                        NOT m.admin_option
+                        AND NOT m.inherit_option
+                        AND m.set_option
+                    ),
+                    false
+                )
+            FROM pg_catalog.pg_auth_members m
+            JOIN pg_catalog.pg_roles parent
+              ON parent.oid = m.roleid
+            JOIN pg_catalog.pg_roles member
+              ON member.oid = m.member
+            WHERE parent.rolname = %s
+              AND member.rolname = %s
+            """,
+            (WORKER_ROLE, LOGIN_ROLE),
+        ),
+        "EXACT_WORKER_MEMBERSHIP_SAFE",
+    )
+
+    require(
+        scalar(
+            cursor,
+            """
+            SELECT
+                pg_catalog.pg_has_role(
+                    current_user, %s, 'SET'
+                )
+                AND NOT pg_catalog.pg_has_role(
+                    current_user, %s, 'USAGE'
+                )
+            """,
+            (WORKER_ROLE, WORKER_ROLE),
+        ),
+        "SELECTIVE_WORKER_MEMBERSHIP",
+    )
 
 
 def check_production_permissions(cursor):
@@ -221,9 +284,10 @@ def check_production_permissions(cursor):
             scalar(
                 cursor,
                 """
-                SELECT NOT has_function_privilege(
-                    current_user, %s, 'EXECUTE'
-                )
+                SELECT NOT
+                    pg_catalog.has_function_privilege(
+                        current_user, %s, 'EXECUTE'
+                    )
                 """,
                 (function,),
             ),
@@ -237,12 +301,12 @@ def check_production_permissions(cursor):
                 cursor,
                 """
                 SELECT
-                    NOT has_any_column_privilege(
+                    NOT pg_catalog.has_any_column_privilege(
                         current_user,
                         %s,
                         'SELECT,INSERT,UPDATE,REFERENCES'
                     )
-                    AND NOT has_table_privilege(
+                    AND NOT pg_catalog.has_table_privilege(
                         current_user,
                         %s,
                         'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
@@ -257,23 +321,28 @@ def check_production_permissions(cursor):
         scalar(
             cursor,
             """
-            SELECT NOT has_schema_privilege(
-                current_user, 'public', 'CREATE'
+            SELECT NOT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_namespace n
+                WHERE pg_catalog.has_schema_privilege(
+                    current_user, n.oid, 'CREATE'
+                )
             )
             """,
         ),
-        "PUBLIC_SCHEMA_CREATE_BLOCKED",
+        "SCHEMA_CREATION_BLOCKED",
     )
 
     require(
         scalar(
             cursor,
             """
-            SELECT NOT has_database_privilege(
-                current_user,
-                current_database(),
-                'CREATE'
-            )
+            SELECT NOT
+                pg_catalog.has_database_privilege(
+                    current_user,
+                    current_database(),
+                    'CREATE'
+                )
             """,
         ),
         "DATABASE_CREATE_BLOCKED",
@@ -301,37 +370,46 @@ def check_transaction_security(cursor):
                 ) = '15s'
                 AND current_setting(
                     'search_path'
-                ) = ''
+                ) IN ('', '""')
+                AND pg_catalog.current_schemas(false)
+                    = ARRAY[]::name[]
             """,
         ),
         "TRANSACTION_SECURITY_SAFE",
     )
 
 
-def check_wallet_read_denied(connection):
+def check_wallet_read_denied(cursor):
 
-    # No wallet rows are requested.
-    # A nested transaction isolates the expected error.
+    cursor.execute(
+        "SAVEPOINT wallet_access_test"
+    )
 
     denied = False
 
     try:
 
-        with connection.transaction():
-
-            with connection.cursor() as cursor:
-
-                cursor.execute(
-                    """
-                    SELECT id
-                    FROM public.bot_state
-                    WHERE false
-                    """
-                )
+        cursor.execute(
+            """
+            SELECT id
+            FROM public.bot_state
+            WHERE false
+            """
+        )
 
     except psycopg.errors.InsufficientPrivilege:
 
         denied = True
+
+    finally:
+
+        cursor.execute(
+            "ROLLBACK TO SAVEPOINT wallet_access_test"
+        )
+
+        cursor.execute(
+            "RELEASE SAVEPOINT wallet_access_test"
+        )
 
     require(
         denied,
@@ -339,174 +417,140 @@ def check_wallet_read_denied(connection):
     )
 
 
-def run_authentication():
+def inspect_connection(connection):
 
-    validate_configuration()
-
-    if os.environ.get(
-        "DOGE_DB_TEST_APPROVAL"
-    ) != "ALLOW_ONE_AUTH_TEST":
-
-        print("TEST_NOT_AUTHORIZED")
-        return 1
-
-    password = os.environ.pop(
-        "DOGE_PROBE_DB_PASSWORD",
-        None,
+    require(
+        connection.pgconn.ssl_in_use is True,
+        "CLIENT_TLS_ACTIVE",
     )
 
-    if not password:
+    with connection.cursor() as cursor:
 
-        print("PASSWORD_SECRET_MISSING")
-        return 1
+        cursor.execute("BEGIN READ ONLY")
 
-    if not os.path.isfile(SSL_ROOT_CERT):
+        cursor.execute(
+            "SET LOCAL statement_timeout = '10s'"
+        )
 
-        print("TRUSTED_CA_FILE_MISSING")
-        return 1
+        cursor.execute(
+            "SET LOCAL lock_timeout = '3s'"
+        )
+
+        cursor.execute(
+            "SET LOCAL idle_in_transaction_session_timeout = '15s'"
+        )
+
+        cursor.execute(
+            "SET LOCAL search_path TO ''"
+        )
+
+        check_transaction_security(cursor)
+        check_identity(cursor, LOGIN_ROLE)
+        check_role_security(cursor, LOGIN_ROLE)
+        check_production_permissions(cursor)
+        check_wallet_read_denied(cursor)
+        check_worker_membership(cursor)
+
+        cursor.execute(
+            "SET LOCAL ROLE doge_probe_worker"
+        )
+
+        check_identity(cursor, WORKER_ROLE)
+        check_transaction_security(cursor)
+        check_role_security(cursor, WORKER_ROLE)
+        check_production_permissions(cursor)
+        check_wallet_read_denied(cursor)
+
+        cursor.execute("RESET ROLE")
+
+        check_identity(cursor, LOGIN_ROLE)
+
+        cursor.execute("ROLLBACK")
+
+
+def run_authentication(connector=None):
 
     connection = None
 
     try:
 
-        print("CONNECTING_ONCE", flush=True)
+        validate_configuration()
+
+        if connector is None:
+
+            print("REAL_AUTHENTICATION_HARD_LOCKED")
+            return 1
+
+        if not isinstance(connector, Mock):
+
+            print("NON_MOCK_CONNECTOR_REJECTED")
+            return 1
+
+        if os.environ.get(
+            "DOGE_DB_TEST_APPROVAL"
+        ) != "ALLOW_ONE_AUTH_TEST":
+
+            print("TEST_NOT_AUTHORIZED")
+            return 1
+
+        password = os.environ.pop(
+            "DOGE_PROBE_DB_PASSWORD",
+            None,
+        )
+
+        if not password:
+
+            print("PASSWORD_SECRET_MISSING")
+            return 1
+
+        if not os.path.isfile(SSL_ROOT_CERT):
+
+            print("TRUSTED_CA_FILE_MISSING")
+            return 1
 
         parameters = connection_parameters(password)
 
         try:
 
-            connection = psycopg.connect(
-                **parameters
-            )
+            connection = connector(**parameters)
 
         finally:
 
             parameters.clear()
             password = None
 
-        require(
-            bool(connection.pgconn.ssl_in_use),
-            "CLIENT_TLS_ACTIVE",
-        )
+        if not isinstance(connection, Mock):
 
-        print(
-            "TLS_VERIFY_FULL_REQUIRED",
-            flush=True,
-        )
-
-        with connection.cursor() as cursor:
-
-            cursor.execute("BEGIN READ ONLY")
-
-            cursor.execute(
-                "SET LOCAL statement_timeout = '10s'"
+            raise SafetyError(
+                "NON_MOCK_CONNECTION_REJECTED"
             )
 
-            cursor.execute(
-                "SET LOCAL lock_timeout = '3s'"
-            )
-
-            cursor.execute(
-                "SET LOCAL idle_in_transaction_session_timeout = '15s'"
-            )
-
-            cursor.execute(
-                "SET LOCAL search_path TO ''"
-            )
-
-            check_transaction_security(cursor)
-
-            check_identity(cursor, LOGIN_ROLE)
-
-            check_role_security(
-                cursor,
-                LOGIN_ROLE,
-            )
-
-            check_production_permissions(cursor)
-
-            check_wallet_read_denied(connection)
-
-            require(
-                scalar(
-                    cursor,
-                    """
-                    SELECT
-                        pg_has_role(
-                            current_user, %s, 'SET'
-                        )
-                        AND NOT pg_has_role(
-                            current_user, %s, 'USAGE'
-                        )
-                    """,
-                    (WORKER_ROLE, WORKER_ROLE),
-                ),
-                "SELECTIVE_WORKER_MEMBERSHIP",
-            )
-
-            cursor.execute(
-                "SET LOCAL ROLE doge_probe_worker"
-            )
-
-            check_identity(cursor, WORKER_ROLE)
-
-            check_transaction_security(cursor)
-
-            check_role_security(
-                cursor,
-                WORKER_ROLE,
-            )
-
-            check_production_permissions(cursor)
-
-            check_wallet_read_denied(connection)
-
-            cursor.execute("RESET ROLE")
-
-            check_identity(cursor, LOGIN_ROLE)
-
-            cursor.execute("ROLLBACK")
+        inspect_connection(connection)
 
         connection.close()
 
         require(
-            connection.closed,
+            connection.closed is True,
             "CONNECTION_CLOSED",
         )
 
+        print("SIMULATED_AUTHENTICATION_SUCCESS")
         print("REAL_MARKET_REQUESTS: ZERO")
         print("FINANCIAL_WRITES: ZERO")
-        print("AUTOMATIC_RETRIES: ZERO")
         print("PRODUCTION_RPC_CALLS: ZERO")
-        print("DATABASE_AUTH_TEST_SUCCESS")
 
         return 0
 
     except SafetyError as exc:
 
-        print(
-            f"SAFETY_TEST_FAILED: {exc}",
-            flush=True,
-        )
+        print(f"SAFETY_TEST_FAILED: {exc}")
 
         return 1
 
     except Exception as exc:
 
-        print(
-            "DATABASE_AUTH_TEST_FAILED",
-            flush=True,
-        )
-
-        print(
-            f"ERROR_TYPE: {type(exc).__name__}",
-            flush=True,
-        )
-
-        state = getattr(exc, "sqlstate", None)
-
-        if state:
-            print(f"SQLSTATE: {state}")
+        print("DATABASE_AUTH_TEST_FAILED")
+        print(f"ERROR_TYPE: {type(exc).__name__}")
 
         return 1
 
@@ -517,13 +561,92 @@ def run_authentication():
             if not connection.closed:
 
                 try:
+
                     connection.close()
 
                 except Exception:
-                    print("CONNECTION_CLOSE_UNCONFIRMED")
+
+                    print(
+                        "CONNECTION_CLOSE_UNCONFIRMED"
+                    )
 
 
 class OfflinePreflightTests(unittest.TestCase):
+
+    def simulated_connection(self):
+
+        connection = MagicMock()
+        cursor = MagicMock()
+
+        connection.closed = False
+        connection.pgconn.ssl_in_use = True
+
+        connection.cursor.return_value.__enter__.return_value = cursor
+
+        state = {"role": LOGIN_ROLE}
+
+        def execute(query, params=None):
+
+            normalized = " ".join(query.split())
+
+            if normalized == "SET LOCAL ROLE doge_probe_worker":
+                state["role"] = WORKER_ROLE
+
+            elif normalized == "RESET ROLE":
+                state["role"] = LOGIN_ROLE
+
+            elif normalized.startswith(
+                "SELECT id FROM public.bot_state"
+            ):
+
+                raise psycopg.errors.InsufficientPrivilege(
+                    "OFFLINE_EXPECTED_DENIAL"
+                )
+
+            if normalized == "SELECT current_user, session_user":
+
+                cursor.fetchone.return_value = (
+                    state["role"],
+                    LOGIN_ROLE,
+                )
+
+            else:
+
+                cursor.fetchone.return_value = (True,)
+
+        def close():
+
+            connection.closed = True
+
+        cursor.execute.side_effect = execute
+        connection.close.side_effect = close
+
+        return connection, cursor
+
+    def run_simulated(self, connector, env=None, ca=True):
+
+        if env is None:
+
+            env = {
+                "DOGE_DB_TEST_APPROVAL":
+                    "ALLOW_ONE_AUTH_TEST",
+
+                "DOGE_PROBE_DB_PASSWORD":
+                    "OFFLINE_TEST_ONLY",
+            }
+
+        with patch.dict(
+            os.environ,
+            env,
+            clear=True,
+        ):
+
+            with patch(
+                "os.path.isfile",
+                return_value=ca,
+            ):
+
+                return run_authentication(connector)
 
     def test_01_configuration(self):
 
@@ -531,9 +654,7 @@ class OfflinePreflightTests(unittest.TestCase):
 
     def test_02_tls_verification(self):
 
-        params = connection_parameters(
-            "OFFLINE_TEST_ONLY"
-        )
+        params = connection_parameters("OFFLINE")
 
         self.assertEqual(
             params["sslmode"],
@@ -542,33 +663,24 @@ class OfflinePreflightTests(unittest.TestCase):
 
     def test_03_gss_disabled(self):
 
-        params = connection_parameters(
-            "OFFLINE_TEST_ONLY"
-        )
-
         self.assertEqual(
-            params["gssencmode"],
+            connection_parameters("OFFLINE")["gssencmode"],
             "disable",
         )
 
     def test_04_endpoint(self):
 
-        params = connection_parameters(
-            "OFFLINE_TEST_ONLY"
-        )
+        params = connection_parameters("OFFLINE")
 
         self.assertEqual(params["host"], HOST)
-        self.assertEqual(params["port"], 5432)
+        self.assertEqual(params["port"], PORT)
         self.assertEqual(params["user"], USERNAME)
+        self.assertEqual(params["dbname"], DATABASE)
 
     def test_05_timeout(self):
 
-        params = connection_parameters(
-            "OFFLINE_TEST_ONLY"
-        )
-
         self.assertEqual(
-            params["connect_timeout"],
+            connection_parameters("OFFLINE")["connect_timeout"],
             10,
         )
 
@@ -580,109 +692,308 @@ class OfflinePreflightTests(unittest.TestCase):
 
     def test_07_missing_approval(self):
 
-        with patch.dict(
-            os.environ,
-            {},
-            clear=True,
-        ):
+        connector = Mock()
 
-            with patch.object(
-                psycopg,
-                "connect",
-            ) as connect:
+        self.assertEqual(
+            self.run_simulated(connector, env={}),
+            1,
+        )
 
-                self.assertEqual(
-                    run_authentication(),
-                    1,
-                )
-
-                connect.assert_not_called()
+        connector.assert_not_called()
 
     def test_08_missing_secret(self):
 
-        with patch.dict(
-            os.environ,
-            {
-                "DOGE_DB_TEST_APPROVAL":
-                    "ALLOW_ONE_AUTH_TEST"
-            },
-            clear=True,
-        ):
+        connector = Mock()
 
-            with patch.object(
-                psycopg,
-                "connect",
-            ) as connect:
+        self.assertEqual(
+            self.run_simulated(
+                connector,
+                env={
+                    "DOGE_DB_TEST_APPROVAL":
+                        "ALLOW_ONE_AUTH_TEST",
+                },
+            ),
+            1,
+        )
 
-                self.assertEqual(
-                    run_authentication(),
-                    1,
-                )
-
-                connect.assert_not_called()
+        connector.assert_not_called()
 
     def test_09_missing_certificate(self):
 
-        with patch.dict(
-            os.environ,
-            {
-                "DOGE_DB_TEST_APPROVAL":
-                    "ALLOW_ONE_AUTH_TEST",
-                "DOGE_PROBE_DB_PASSWORD":
-                    "OFFLINE_TEST_ONLY",
-            },
-            clear=True,
-        ):
+        connector = Mock()
 
-            with patch(
-                "os.path.isfile",
-                return_value=False,
-            ):
+        self.assertEqual(
+            self.run_simulated(connector, ca=False),
+            1,
+        )
 
-                with patch.object(
-                    psycopg,
-                    "connect",
-                ) as connect:
-
-                    self.assertEqual(
-                        run_authentication(),
-                        1,
-                    )
-
-                    connect.assert_not_called()
+        connector.assert_not_called()
 
     def test_10_single_failed_attempt(self):
 
-        with patch.dict(
-            os.environ,
-            {
-                "DOGE_DB_TEST_APPROVAL":
-                    "ALLOW_ONE_AUTH_TEST",
-                "DOGE_PROBE_DB_PASSWORD":
-                    "OFFLINE_TEST_ONLY",
-            },
-            clear=True,
+        connector = Mock(
+            side_effect=RuntimeError("OFFLINE_FAILURE")
+        )
+
+        self.assertEqual(
+            self.run_simulated(connector),
+            1,
+        )
+
+        connector.assert_called_once()
+
+    def test_11_real_auth_hard_locked(self):
+
+        with patch.object(
+            psycopg,
+            "connect",
+        ) as real_connect:
+
+            self.assertEqual(
+                run_authentication(),
+                1,
+            )
+
+            real_connect.assert_not_called()
+
+    def test_12_non_mock_connector_rejected(self):
+
+        self.assertEqual(
+            self.run_simulated(lambda **kwargs: None),
+            1,
+        )
+
+    def test_13_successful_simulated_auth(self):
+
+        connection, cursor = self.simulated_connection()
+
+        connector = Mock(return_value=connection)
+
+        self.assertEqual(
+            self.run_simulated(connector),
+            0,
+        )
+
+        connector.assert_called_once()
+
+        self.assertTrue(connection.closed)
+
+    def test_14_tls_inactive_rejected(self):
+
+        connection, cursor = self.simulated_connection()
+
+        connection.pgconn.ssl_in_use = False
+
+        self.assertEqual(
+            self.run_simulated(
+                Mock(return_value=connection)
+            ),
+            1,
+        )
+
+        self.assertTrue(connection.closed)
+
+        cursor.execute.assert_not_called()
+
+    def test_15_identity_mismatch(self):
+
+        cursor = MagicMock()
+
+        cursor.fetchone.return_value = (
+            "unexpected_role",
+            LOGIN_ROLE,
+        )
+
+        with self.assertRaises(SafetyError):
+
+            check_identity(cursor, LOGIN_ROLE)
+
+    def test_16_transaction_security_rejected(self):
+
+        cursor = MagicMock()
+
+        cursor.fetchone.return_value = (False,)
+
+        with self.assertRaises(SafetyError):
+
+            check_transaction_security(cursor)
+
+    def test_17_admin_option_rejected(self):
+
+        cursor = MagicMock()
+
+        cursor.fetchone.side_effect = [
+            (True,),
+            (True,),
+            *[(True,)] * len(PROTECTED_ROLES),
+            (False,),
+        ]
+
+        with self.assertRaisesRegex(
+            SafetyError,
+            "ROLE_ADMIN_OPTION_BLOCKED",
         ):
 
-            with patch(
-                "os.path.isfile",
-                return_value=True,
-            ):
+            check_role_security(cursor, LOGIN_ROLE)
 
-                with patch.object(
-                    psycopg,
-                    "connect",
-                    side_effect=RuntimeError(
-                        "OFFLINE_SIMULATION"
-                    ),
-                ) as connect:
+    def test_18_membership_rejected(self):
 
-                    self.assertEqual(
-                        run_authentication(),
-                        1,
-                    )
+        cursor = MagicMock()
 
-                    connect.assert_called_once()
+        cursor.fetchone.return_value = (False,)
+
+        with self.assertRaises(SafetyError):
+
+            check_worker_membership(cursor)
+
+    def test_19_wallet_denial_savepoint(self):
+
+        connection, cursor = self.simulated_connection()
+
+        check_wallet_read_denied(cursor)
+
+        queries = [
+            call.args[0].strip()
+            for call in cursor.execute.call_args_list
+        ]
+
+        self.assertIn(
+            "SAVEPOINT wallet_access_test",
+            queries,
+        )
+
+        self.assertIn(
+            "ROLLBACK TO SAVEPOINT wallet_access_test",
+            queries,
+        )
+
+        self.assertIn(
+            "RELEASE SAVEPOINT wallet_access_test",
+            queries,
+        )
+
+    def test_20_unexpected_wallet_access_rejected(self):
+
+        cursor = MagicMock()
+
+        with self.assertRaisesRegex(
+            SafetyError,
+            "ACTUAL_WALLET_READ_DENIED",
+        ):
+
+            check_wallet_read_denied(cursor)
+
+    def test_21_unexpected_wallet_error_rejected(self):
+
+        cursor = MagicMock()
+
+        cursor.execute.side_effect = [
+            None,
+            RuntimeError("UNEXPECTED_ERROR"),
+            None,
+            None,
+        ]
+
+        with self.assertRaises(RuntimeError):
+
+            check_wallet_read_denied(cursor)
+
+    def test_22_connection_closed_after_failure(self):
+
+        connection, cursor = self.simulated_connection()
+
+        cursor.execute.side_effect = RuntimeError(
+            "OFFLINE_QUERY_FAILURE"
+        )
+
+        self.assertEqual(
+            self.run_simulated(
+                Mock(return_value=connection)
+            ),
+            1,
+        )
+
+        connection.close.assert_called_once()
+
+        self.assertTrue(connection.closed)
+
+    def test_23_secret_not_printed(self):
+
+        output = io.StringIO()
+
+        connector = Mock(
+            side_effect=RuntimeError(
+                "OFFLINE_PRIVATE_SECRET"
+            )
+        )
+
+        with redirect_stdout(output):
+
+            result = self.run_simulated(
+                connector,
+                env={
+                    "DOGE_DB_TEST_APPROVAL":
+                        "ALLOW_ONE_AUTH_TEST",
+
+                    "DOGE_PROBE_DB_PASSWORD":
+                        "OFFLINE_PRIVATE_SECRET",
+                },
+            )
+
+        self.assertEqual(result, 1)
+
+        self.assertNotIn(
+            "OFFLINE_PRIVATE_SECRET",
+            output.getvalue(),
+        )
+
+    def test_24_read_only_and_role_sequence(self):
+
+        connection, cursor = self.simulated_connection()
+
+        self.assertEqual(
+            self.run_simulated(
+                Mock(return_value=connection)
+            ),
+            0,
+        )
+
+        queries = [
+            " ".join(call.args[0].split())
+            for call in cursor.execute.call_args_list
+        ]
+
+        self.assertEqual(
+            queries[0],
+            "BEGIN READ ONLY",
+        )
+
+        self.assertLess(
+            queries.index(
+                "SET LOCAL ROLE doge_probe_worker"
+            ),
+            queries.index("RESET ROLE"),
+        )
+
+        self.assertEqual(
+            queries[-1],
+            "ROLLBACK",
+        )
+
+        self.assertNotIn("COMMIT", queries)
+
+    def test_25_production_rpc_denial(self):
+
+        cursor = MagicMock()
+
+        cursor.fetchone.return_value = (False,)
+
+        with self.assertRaisesRegex(
+            SafetyError,
+            "RPC_BLOCKED",
+        ):
+
+            check_production_permissions(cursor)
 
 
 def run_offline_preflight():
@@ -690,28 +1001,55 @@ def run_offline_preflight():
     if os.environ.get("DOGE_PROBE_DB_PASSWORD"):
 
         print("OFFLINE_TEST_REJECTED_SECRET_PRESENT")
+
         return 1
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(
         OfflinePreflightTests
     )
 
-    result = unittest.TextTestRunner(
-        verbosity=2
-    ).run(suite)
+    with patch.object(
+        psycopg,
+        "connect",
+        side_effect=SafetyError(
+            "REAL_DATABASE_CONNECTION_FORBIDDEN"
+        ),
+    ) as real_connect:
+
+        result = unittest.TextTestRunner(
+            verbosity=2
+        ).run(suite)
+
+        if real_connect.call_count != 0:
+
+            print("REAL_CONNECT_ATTEMPT_DETECTED")
+
+            return 1
 
     if not result.wasSuccessful():
+
         return 1
 
-    if result.testsRun != 10:
+    if result.testsRun != EXPECTED_TEST_COUNT:
+
+        print("UNEXPECTED_TEST_COUNT")
+
         return 1
 
     if result.skipped or result.expectedFailures:
+
         return 1
 
     print("OFFLINE_PREFLIGHT_SUCCESS")
-    print("OFFLINE_TESTS_PASSED: 10/10")
+
+    print(
+        f"OFFLINE_TESTS_PASSED: "
+        f"{EXPECTED_TEST_COUNT}/{EXPECTED_TEST_COUNT}"
+    )
+
     print("REAL_DATABASE_CONNECTIONS: ZERO")
+    print("REAL_AUTHENTICATION_HARD_LOCKED")
+    print("AUTH_SECURITY_V1_3_SUCCESS")
 
     return 0
 
@@ -729,7 +1067,9 @@ def main():
 
     if sys.argv[1:] == ["--auth"]:
 
-        return run_authentication()
+        print("REAL_AUTHENTICATION_HARD_LOCKED")
+
+        return 1
 
     print("EXPLICIT_TEST_MODE_REQUIRED")
 
