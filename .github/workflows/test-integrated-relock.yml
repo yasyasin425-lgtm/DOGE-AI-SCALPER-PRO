@@ -1,0 +1,898 @@
+# File: .github/workflows/test-integrated-relock.yml
+# Commit: Add integrated PostgreSQL relock test V1.0
+# DOGE AI SCALPER PRO
+# Step 230.7.3.7.14.5.6.1
+
+name: Test Integrated PostgreSQL Relock
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: "Isolated integration approval"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-integrated-relock
+  cancel-in-progress: false
+
+jobs:
+
+  integrated-relock:
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 10
+
+    env:
+      SUPABASE_URL: ""
+      SUPABASE_SERVICE_ROLE_KEY: ""
+      SUPABASE_URL_V2: ""
+      SUPABASE_SERVICE_ROLE_KEY_V2: ""
+      DOGE_PROBE_DB_PASSWORD: ""
+      DOGE_MARKET_START: ""
+      DOGE_PAPER_ACTIVATION: ""
+      DOGE_DB_TEST_APPROVAL: ""
+
+    steps:
+
+      - name: Validate approval
+
+        env:
+          APPROVAL: ${{ inputs.approval }}
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          test "$GITHUB_REF" = "refs/heads/main"
+
+          test "$APPROVAL" = \
+            "ALLOW_ISOLATED_RELOCK_INTEGRATION"
+
+          echo "INTEGRATION_APPROVAL_VALID"
+
+      - name: Verify safety environment
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          test -z "$SUPABASE_URL"
+          test -z "$SUPABASE_SERVICE_ROLE_KEY"
+          test -z "$SUPABASE_URL_V2"
+          test -z "$SUPABASE_SERVICE_ROLE_KEY_V2"
+          test -z "$DOGE_PROBE_DB_PASSWORD"
+          test -z "$DOGE_MARKET_START"
+          test -z "$DOGE_PAPER_ACTIVATION"
+          test -z "$DOGE_DB_TEST_APPROVAL"
+
+          echo "PRODUCTION_CREDENTIALS_NOT_INJECTED"
+
+      - name: Start isolated PostgreSQL
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          docker pull postgres:17
+
+          docker run -d \
+            --name doge-relock-local \
+            --network none \
+            -e POSTGRES_PASSWORD=LOCAL_ADMIN_ONLY \
+            -e POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256" \
+            postgres:17
+
+          test "$(docker inspect \
+            -f '{{.HostConfig.NetworkMode}}' \
+            doge-relock-local)" = "none"
+
+          for attempt in $(seq 1 60); do
+
+            if docker exec doge-relock-local \
+              pg_isready -U postgres -d postgres \
+              >/dev/null 2>&1; then
+
+              echo "LOCAL_POSTGRESQL_READY"
+              break
+
+            fi
+
+            sleep 1
+
+          done
+
+          docker exec doge-relock-local \
+            pg_isready -U postgres -d postgres
+
+          echo "CONTAINER_NETWORK_DISABLED"
+
+      - name: Create isolated test fixtures
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          docker exec -i doge-relock-local \
+            psql -X -v ON_ERROR_STOP=1 \
+            -U postgres -d postgres <<'SQL'
+
+          CREATE ROLE doge_fixture_login
+              LOGIN
+              NOSUPERUSER
+              NOCREATEDB
+              NOCREATEROLE
+              NOINHERIT
+              NOREPLICATION
+              NOBYPASSRLS
+              CONNECTION LIMIT 4
+              PASSWORD 'LOCAL_FIXTURE_ONLY'
+              VALID UNTIL 'infinity';
+
+          CREATE SCHEMA relock_fixture
+              AUTHORIZATION postgres;
+
+          REVOKE ALL ON SCHEMA relock_fixture
+              FROM PUBLIC;
+
+          CREATE TABLE relock_fixture.wallet (
+              id integer PRIMARY KEY,
+              balance numeric NOT NULL
+          );
+
+          INSERT INTO relock_fixture.wallet
+              VALUES (1, 100.238433);
+
+          CREATE TABLE relock_fixture.control (
+              id integer PRIMARY KEY,
+              deadline timestamptz,
+              relocked_at timestamptz,
+              terminated_sessions integer,
+              guard_pid integer
+          );
+
+          INSERT INTO relock_fixture.control(id)
+              VALUES (1);
+
+          REVOKE ALL ON ALL TABLES
+              IN SCHEMA relock_fixture
+              FROM PUBLIC, doge_fixture_login;
+
+          ALTER ROLE doge_fixture_login
+              SET search_path TO '';
+
+          ALTER ROLE doge_fixture_login
+              SET statement_timeout TO '60s';
+
+          ALTER ROLE doge_fixture_login
+              SET idle_in_transaction_session_timeout
+              TO '15s';
+
+          SQL
+
+          echo "ISOLATED_FIXTURES_CREATED"
+
+      - name: Install isolated test dependencies
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          docker exec doge-relock-local \
+            bash -c 'command -v psql'
+
+          python3 --version
+
+          echo "LOCAL_TEST_RUNTIME_READY"
+
+      - name: Execute integrated relock test
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+
+          import os
+          import signal
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          from pathlib import Path
+
+
+          CONTAINER = "doge-relock-local"
+
+
+          def require(condition, message):
+
+              if not condition:
+                  raise RuntimeError(message)
+
+
+          def admin(sql):
+
+              result = subprocess.run(
+                  [
+                      "docker", "exec", CONTAINER,
+                      "psql", "-X", "-qAt",
+                      "-v", "ON_ERROR_STOP=1",
+                      "-U", "postgres",
+                      "-d", "postgres",
+                      "-c", sql
+                  ],
+                  capture_output=True,
+                  text=True,
+                  timeout=15
+              )
+
+              require(
+                  result.returncode == 0,
+                  "LOCAL_ADMIN_SQL_FAILED: "
+                  + result.stderr
+              )
+
+              return result.stdout.strip()
+
+
+          def login(sql="SELECT current_user"):
+
+              return subprocess.run(
+                  [
+                      "docker", "exec",
+                      "-e",
+                      "PGPASSWORD=LOCAL_FIXTURE_ONLY",
+                      "-e", "PGCONNECT_TIMEOUT=5",
+                      CONTAINER,
+                      "psql", "-X", "-qAt",
+                      "-v", "ON_ERROR_STOP=1",
+                      "-h", "127.0.0.1",
+                      "-U", "doge_fixture_login",
+                      "-d", "postgres",
+                      "-c", sql
+                  ],
+                  capture_output=True,
+                  text=True,
+                  timeout=15
+              )
+
+
+          def require_auth_denied(result):
+
+              require(
+                  result.returncode != 0,
+                  "UNEXPECTED_AUTHENTICATION_SUCCESS"
+              )
+
+              require(
+                  "FATAL:" in result.stderr,
+                  "AUTHENTICATION_DENIAL_NOT_CONFIRMED"
+              )
+
+
+          def wait_until(predicate, timeout=10):
+
+              end = time.monotonic() + timeout
+
+              while time.monotonic() < end:
+
+                  if predicate():
+                      return
+
+                  time.sleep(0.1)
+
+              raise RuntimeError(
+                  "EXPECTED_STATE_NOT_REACHED"
+              )
+
+
+          require(
+              admin(
+                  "SELECT current_setting("
+                  "'server_version_num')::int "
+                  "BETWEEN 170000 AND 179999"
+              ) == "t",
+              "UNEXPECTED_DATABASE_VERSION"
+          )
+
+
+          require(
+              login().stdout.strip()
+              == "doge_fixture_login",
+              "INITIAL_AUTHENTICATION_FAILED"
+          )
+
+          print(
+              "LOCAL_AUTHENTICATION_SUCCESS",
+              flush=True
+          )
+
+
+          denied = login(
+              "SELECT balance "
+              "FROM relock_fixture.wallet"
+          )
+
+          require(
+              denied.returncode != 0
+              and "permission denied" in denied.stderr,
+              "FIXTURE_PERMISSION_DENIAL_FAILED"
+          )
+
+          print(
+              "PROTECTED_DATA_ACCESS_DENIED",
+              flush=True
+          )
+
+
+          admin(
+              "ALTER ROLE doge_fixture_login "
+              "VALID UNTIL '2000-01-01 00:00:00+00'"
+          )
+
+          require_auth_denied(login())
+
+          require(
+              admin(
+                  "SELECT rolcanlogin "
+                  "AND rolconnlimit = 4 "
+                  "AND rolvaliduntil < clock_timestamp() "
+                  "FROM pg_roles "
+                  "WHERE rolname = 'doge_fixture_login'"
+              ) == "t",
+              "EXPIRATION_TEST_STATE_INVALID"
+          )
+
+          print(
+              "EXPIRED_PASSWORD_AUTHENTICATION_DENIED",
+              flush=True
+          )
+
+
+          admin(
+              "ALTER ROLE doge_fixture_login "
+              "VALID UNTIL 'infinity'"
+          )
+
+          require(
+              login().stdout.strip()
+              == "doge_fixture_login",
+              "AUTHENTICATION_RECOVERY_FAILED"
+          )
+
+          print(
+              "PASSWORD_EXPIRATION_CONTROL_VERIFIED",
+              flush=True
+          )
+
+
+          worker_code = r'''
+          import subprocess
+          import sys
+          import time
+
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+
+          command = [
+              "docker", "exec",
+              "-e",
+              "PGPASSWORD=LOCAL_FIXTURE_ONLY",
+              "-e",
+              "PGAPPNAME=doge_crash_worker",
+              "doge-relock-local",
+              "psql", "-X", "-qAt",
+              "-v", "ON_ERROR_STOP=1",
+              "-h", "127.0.0.1",
+              "-U", "doge_fixture_login",
+              "-d", "postgres",
+              "-c", "SELECT pg_sleep(55)"
+          ]
+
+          try:
+
+              connection = subprocess.Popen(
+                  command
+              )
+
+              (root / "worker_ready").write_text(
+                  "READY"
+              )
+
+              while connection.poll() is None:
+
+                  time.sleep(0.1)
+
+          finally:
+
+              (root / "normal_cleanup").write_text(
+                  "CLEANUP_EXECUTED"
+              )
+
+              if connection.poll() is None:
+
+                  connection.terminate()
+
+          '''
+
+
+          guard_code = r'''
+          import subprocess
+          import sys
+          import time
+
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+
+
+          def sql(statement):
+
+              result = subprocess.run(
+                  [
+                      "docker", "exec",
+                      "doge-relock-local",
+                      "psql", "-X", "-qAt",
+                      "-v", "ON_ERROR_STOP=1",
+                      "-U", "postgres",
+                      "-d", "postgres",
+                      "-c", statement
+                  ],
+                  capture_output=True,
+                  text=True,
+                  timeout=15
+              )
+
+              if result.returncode != 0:
+
+                  raise RuntimeError(
+                      "GUARD_SQL_FAILED: "
+                      + result.stderr
+                  )
+
+              return result.stdout.strip()
+
+
+          (root / "guard_ready").write_text(
+              "READY"
+          )
+
+          end = time.monotonic() + 90
+
+          while time.monotonic() < end:
+
+              due = sql(
+                  "SELECT COALESCE("
+                  "deadline <= clock_timestamp(), "
+                  "false) "
+                  "FROM relock_fixture.control "
+                  "WHERE id = 1"
+              )
+
+              if due != "t":
+
+                  time.sleep(0.25)
+                  continue
+
+              sql(
+                  "ALTER ROLE doge_fixture_login "
+                  "NOLOGIN CONNECTION LIMIT 0 "
+                  "PASSWORD NULL "
+                  "VALID UNTIL "
+                  "'2000-01-01 00:00:00+00'"
+              )
+
+              result = sql(
+                  """
+                  WITH terminated AS MATERIALIZED (
+
+                      SELECT pg_terminate_backend(
+                          pid, 5000
+                      ) AS success
+
+                      FROM pg_stat_activity
+
+                      WHERE usename =
+                          'doge_fixture_login'
+
+                        AND datname = 'postgres'
+
+                        AND backend_type =
+                            'client backend'
+
+                        AND pid <> pg_backend_pid()
+
+                  )
+
+                  UPDATE relock_fixture.control
+
+                  SET
+
+                      relocked_at =
+                          clock_timestamp(),
+
+                      terminated_sessions = (
+                          SELECT count(*)
+                          FROM terminated
+                          WHERE success
+                      ),
+
+                      guard_pid = pg_backend_pid()
+
+                  WHERE id = 1
+
+                  RETURNING terminated_sessions
+                  """
+              )
+
+              print(
+                  "GUARD_TERMINATED_SESSIONS="
+                  + result,
+                  flush=True
+              )
+
+              sys.exit(0)
+
+          sys.exit(1)
+          '''
+
+
+          worker = None
+          guard = None
+          survivor = None
+
+
+          with tempfile.TemporaryDirectory(
+              prefix="doge-integrated-relock-"
+          ) as directory:
+
+              root = Path(directory)
+
+              try:
+
+                  guard = subprocess.Popen(
+                      [
+                          sys.executable,
+                          "-I", "-c",
+                          guard_code,
+                          directory
+                      ]
+                  )
+
+                  wait_until(
+                      lambda:
+                      (root / "guard_ready").exists()
+                  )
+
+                  require(
+                      guard.poll() is None,
+                      "GUARD_NOT_RUNNING"
+                  )
+
+                  print(
+                      "INDEPENDENT_GUARD_READY",
+                      flush=True
+                  )
+
+
+                  admin(
+                      "UPDATE relock_fixture.control "
+                      "SET deadline = "
+                      "clock_timestamp() "
+                      "+ interval '30 seconds' "
+                      "WHERE id = 1"
+                  )
+
+
+                  survivor = subprocess.Popen(
+                      [
+                          "docker", "exec",
+                          "-e",
+                          "PGPASSWORD=LOCAL_FIXTURE_ONLY",
+                          "-e",
+                          "PGAPPNAME=doge_survivor",
+                          CONTAINER,
+                          "psql", "-X", "-qAt",
+                          "-h", "127.0.0.1",
+                          "-U", "doge_fixture_login",
+                          "-d", "postgres",
+                          "-c", "SELECT pg_sleep(55)"
+                      ],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL
+                  )
+
+
+                  worker = subprocess.Popen(
+                      [
+                          sys.executable,
+                          "-I", "-c",
+                          worker_code,
+                          directory
+                      ]
+                  )
+
+                  wait_until(
+                      lambda:
+                      (root / "worker_ready").exists()
+                  )
+
+
+                  wait_until(
+                      lambda: admin(
+                          "SELECT count(*) "
+                          "FROM pg_stat_activity "
+                          "WHERE usename = "
+                          "'doge_fixture_login' "
+                          "AND application_name IN ("
+                          "'doge_crash_worker',"
+                          "'doge_survivor') "
+                          "AND state = 'active'"
+                      ) == "2"
+                  )
+
+                  print(
+                      "TWO_ACTIVE_DATABASE_SESSIONS",
+                      flush=True
+                  )
+
+
+                  require(
+                      admin(
+                          "SELECT deadline > "
+                          "clock_timestamp() "
+                          "FROM relock_fixture.control "
+                          "WHERE id = 1"
+                      ) == "t",
+                      "DEADLINE_ALREADY_EXPIRED"
+                  )
+
+
+                  worker.kill()
+
+                  require(
+                      worker.wait(timeout=5)
+                      == -signal.SIGKILL,
+                      "WORKER_CRASH_NOT_CONFIRMED"
+                  )
+
+                  require(
+                      not (
+                          root / "normal_cleanup"
+                      ).exists(),
+                      "NORMAL_CLEANUP_EXECUTED"
+                  )
+
+                  require(
+                      guard.poll() is None,
+                      "GUARD_STOPPED_WITH_WORKER"
+                  )
+
+                  print(
+                      "PYTHON_SIGKILL_CONFIRMED",
+                      flush=True
+                  )
+
+                  print(
+                      "NORMAL_CLEANUP_NOT_EXECUTED",
+                      flush=True
+                  )
+
+
+                  require(
+                      admin(
+                          "SELECT count(*) "
+                          "FROM pg_stat_activity "
+                          "WHERE usename = "
+                          "'doge_fixture_login' "
+                          "AND application_name = "
+                          "'doge_survivor'"
+                      ) == "1",
+                      "SURVIVING_SESSION_NOT_FOUND"
+                  )
+
+                  print(
+                      "ACTIVE_SESSION_SURVIVED_CRASH",
+                      flush=True
+                  )
+
+
+                  require(
+                      guard.wait(timeout=80) == 0,
+                      "INDEPENDENT_GUARD_FAILED"
+                  )
+
+
+                  require(
+                      admin(
+                          "SELECT NOT rolcanlogin "
+                          "AND rolconnlimit = 0 "
+                          "AND rolvaliduntil "
+                          "< clock_timestamp() "
+                          "FROM pg_roles "
+                          "WHERE rolname = "
+                          "'doge_fixture_login'"
+                      ) == "t",
+                      "ROLE_RELOCK_FAILED"
+                  )
+
+                  print(
+                      "DATABASE_ROLE_RELOCKED",
+                      flush=True
+                  )
+
+
+                  wait_until(
+                      lambda: admin(
+                          "SELECT count(*) "
+                          "FROM pg_stat_activity "
+                          "WHERE usename = "
+                          "'doge_fixture_login'"
+                      ) == "0"
+                  )
+
+                  require(
+                      int(
+                          admin(
+                              "SELECT terminated_sessions "
+                              "FROM relock_fixture.control "
+                              "WHERE id = 1"
+                          )
+                      ) >= 1,
+                      "SESSION_TERMINATION_NOT_PROVEN"
+                  )
+
+                  require(
+                      survivor.wait(timeout=10) != 0,
+                      "SURVIVOR_TERMINATION_NOT_CONFIRMED"
+                  )
+
+                  print(
+                      "ACTIVE_SESSIONS_TERMINATED",
+                      flush=True
+                  )
+
+
+                  require_auth_denied(login())
+
+                  print(
+                      "POST_RELOCK_AUTHENTICATION_DENIED",
+                      flush=True
+                  )
+
+
+                  delay = float(
+                      admin(
+                          "SELECT extract(epoch FROM "
+                          "(relocked_at - deadline)) "
+                          "FROM relock_fixture.control "
+                          "WHERE id = 1"
+                      )
+                  )
+
+                  require(
+                      0 <= delay <= 15,
+                      "RELOCK_DELAY_OUTSIDE_TEST_LIMIT"
+                  )
+
+                  print(
+                      f"RELOCK_DELAY_SECONDS={delay:.3f}",
+                      flush=True
+                  )
+
+
+                  require(
+                      admin(
+                          "SELECT balance = 100.238433 "
+                          "FROM relock_fixture.wallet "
+                          "WHERE id = 1"
+                      ) == "t",
+                      "FIXTURE_WALLET_CHANGED"
+                  )
+
+                  require(
+                      admin(
+                          "SELECT count(*) "
+                          "FROM relock_fixture.wallet"
+                      ) == "1",
+                      "FIXTURE_RECORDS_CHANGED"
+                  )
+
+                  require(
+                      not (
+                          root / "normal_cleanup"
+                      ).exists(),
+                      "WORKER_CLEANUP_UNEXPECTED"
+                  )
+
+                  print(
+                      "LOCAL_WALLET_UNCHANGED",
+                      flush=True
+                  )
+
+                  print(
+                      "INTEGRATED_RELOCK_TEST_SUCCESS",
+                      flush=True
+                  )
+
+
+              finally:
+
+                  for process in (
+                      worker, guard, survivor
+                  ):
+
+                      if process is not None:
+
+                          if process.poll() is None:
+
+                              process.kill()
+
+                              process.wait(timeout=5)
+
+
+          require(
+              not root.exists(),
+              "TEMPORARY_FILES_NOT_REMOVED"
+          )
+
+          print("LOCAL_TEMPORARY_FILES_REMOVED")
+
+          PY
+
+      - name: Remove isolated PostgreSQL
+
+        if: always()
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          if docker container inspect \
+            doge-relock-local >/dev/null 2>&1; then
+
+            docker rm -f -v doge-relock-local
+
+          fi
+
+          if docker container inspect \
+            doge-relock-local >/dev/null 2>&1; then
+
+            echo "CONTAINER_CLEANUP_FAILED"
+            exit 1
+
+          fi
+
+          echo "LOCAL_CONTAINER_CLEANUP_SUCCESS"
+
+      - name: Final safety report
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          echo "PRODUCTION_DATABASE_CONNECTIONS=ZERO"
+          echo "PRODUCTION_CREDENTIALS_NOT_USED"
+          echo "REAL_MARKET_REQUESTS=ZERO"
+          echo "PRODUCTION_FINANCIAL_WRITES=ZERO"
+          echo "PRODUCTION_AUTHENTICATION_NOT_ENABLED"
+          echo "PRODUCTION_ENGINE_NOT_STARTED"
+          echo "LIVE_TRADING_NOT_ENABLED"
+          echo "KEEP_ALL_CONNECTIONS_LOCKED"
+          echo "INTEGRATED_RELOCK_WORKFLOW_SUCCESS"
