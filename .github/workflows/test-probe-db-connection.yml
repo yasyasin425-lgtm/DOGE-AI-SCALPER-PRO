@@ -2,12 +2,13 @@
 name: Test Probe Database Connection
 
 # DOGE AI SCALPER PRO
-# Protected Authentication Workflow V1.2
+# Protected Authentication Workflow V1.3
+# Verified dependency hashes
+# Real authentication remains hard locked
 
 on:
   workflow_dispatch:
     inputs:
-
       mode:
         description: "Select test mode"
         required: true
@@ -34,7 +35,7 @@ jobs:
 
   validate-request:
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     timeout-minutes: 2
 
@@ -104,9 +105,9 @@ jobs:
       inputs.mode == 'OFFLINE_PREFLIGHT' &&
       inputs.approval == 'ALLOW_OFFLINE_PREFLIGHT'
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     env:
       PYTHONUNBUFFERED: "1"
@@ -132,39 +133,6 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Create isolated Python environment
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python -I -m venv \
-            "$RUNNER_TEMP/doge-auth-venv"
-
-      - name: Install isolated database driver
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          "$RUNNER_TEMP/doge-auth-venv/bin/python" \
-            -I -m pip --isolated install \
-            --disable-pip-version-check \
-            --no-cache-dir \
-            --only-binary=:all: \
-            --index-url https://pypi.org/simple \
-            "psycopg[binary]==3.2.9"
-
-      - name: Prepare isolated test script
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p "$RUNNER_TEMP/doge-auth-test"
-
-          cp test_probe_db_connection.py \
-            "$RUNNER_TEMP/doge-auth-test/test_probe_db_connection.py"
-
-          echo "ISOLATED_TEST_SCRIPT_READY"
-
       - name: Verify secrets are not injected
         shell: bash
         run: |
@@ -180,6 +148,217 @@ jobs:
           test -z "${DOGE_MARKET_START:-}"
 
           echo "TEST_CREDENTIALS_NOT_INJECTED"
+
+      - name: Verify runtime platform
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -I - <<'PY'
+          import platform
+          import sys
+
+          if sys.version_info[:2] != (3, 11):
+              raise RuntimeError("INVALID_PYTHON_VERSION")
+
+          if platform.system() != "Linux":
+              raise RuntimeError("INVALID_PLATFORM")
+
+          if platform.machine() != "x86_64":
+              raise RuntimeError("INVALID_ARCHITECTURE")
+
+          print("RUNTIME_PLATFORM_VERIFIED")
+          PY
+
+      - name: Create isolated Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -I -m venv \
+            "$RUNNER_TEMP/doge-auth-venv"
+
+          mkdir -p "$RUNNER_TEMP/doge-auth-test"
+          mkdir -p "$RUNNER_TEMP/doge-auth-wheels"
+
+          cp requirements-probe-auth.txt \
+            "$RUNNER_TEMP/doge-auth-test/requirements-probe-auth.txt"
+
+          cp test_probe_db_connection.py \
+            "$RUNNER_TEMP/doge-auth-test/test_probe_db_connection.py"
+
+          echo "ISOLATED_ENVIRONMENT_READY"
+
+      - name: Validate exact dependency lock
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -I - <<'PY'
+          import os
+          import pathlib
+
+          expected = {
+              "psycopg==3.2.9 --hash=sha256:"
+              "01a8dadccdaac2123c916208c96e06631641c0566b22005493f09663c7a8d3b6",
+
+              "psycopg-binary==3.2.9 --hash=sha256:"
+              "f34e88940833d46108f949fdc1fcfb74d6b5ae076550cd67ab59ef47555dba95",
+
+              "typing-extensions==4.16.0 --hash=sha256:"
+              "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+
+              "--require-hashes",
+              "--only-binary=:all:",
+          }
+
+          path = (
+              pathlib.Path(os.environ["RUNNER_TEMP"])
+              / "doge-auth-test"
+              / "requirements-probe-auth.txt"
+          )
+
+          content = path.read_text(encoding="utf-8")
+          content = content.replace("\\\n", " ")
+
+          lines = [
+              " ".join(line.split())
+              for line in content.splitlines()
+              if line.strip()
+              and not line.strip().startswith("#")
+          ]
+
+          if len(lines) != len(expected):
+              raise RuntimeError("DEPENDENCY_LOCK_COUNT_MISMATCH")
+
+          if set(lines) != expected:
+              raise RuntimeError("DEPENDENCY_LOCK_MISMATCH")
+
+          print("EXACT_DEPENDENCY_LOCK_VERIFIED")
+          print("PINNED_DEPENDENCIES: 3/3")
+          PY
+
+      - name: Download hash-verified wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$RUNNER_TEMP/doge-auth-venv/bin/python" \
+            -I -m pip --isolated download \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --require-hashes \
+            --only-binary=:all: \
+            --index-url https://pypi.org/simple \
+            --dest "$RUNNER_TEMP/doge-auth-wheels" \
+            -r "$RUNNER_TEMP/doge-auth-test/requirements-probe-auth.txt"
+
+          echo "HASH_VERIFIED_DOWNLOAD_SUCCESS"
+
+      - name: Reject incorrect dependency hash
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BAD_REQUIREMENTS="$RUNNER_TEMP/doge-auth-test/invalid-hash.txt"
+
+          printf '%s\n' \
+            "psycopg==3.2.9 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000" \
+            > "$BAD_REQUIREMENTS"
+
+          mkdir -p "$RUNNER_TEMP/doge-rejected-wheels"
+
+          LOG="$RUNNER_TEMP/doge-auth-test/hash-rejection.log"
+
+          if "$RUNNER_TEMP/doge-auth-venv/bin/python" \
+            -I -m pip --isolated download \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --no-index \
+            --no-deps \
+            --require-hashes \
+            --only-binary=:all: \
+            --find-links "$RUNNER_TEMP/doge-auth-wheels" \
+            --dest "$RUNNER_TEMP/doge-rejected-wheels" \
+            -r "$BAD_REQUIREMENTS" > "$LOG" 2>&1
+          then
+            echo "SECURITY_FAILURE_INVALID_HASH_ACCEPTED"
+            exit 1
+          fi
+
+          if ! grep -qi \
+            "DO NOT MATCH THE HASHES" "$LOG"
+          then
+            echo "UNEXPECTED_REJECTION_REASON"
+            cat "$LOG"
+            exit 1
+          fi
+
+          if [[ -n "$(find "$RUNNER_TEMP/doge-rejected-wheels" -type f -print -quit)" ]]; then
+            echo "SECURITY_FAILURE_REJECTED_FILE_PRESENT"
+            exit 1
+          fi
+
+          echo "INVALID_HASH_REJECTED"
+          echo "NEGATIVE_HASH_TEST_SUCCESS"
+
+      - name: Install verified dependencies offline
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$RUNNER_TEMP/doge-auth-venv/bin/python" \
+            -I -m pip --isolated install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --no-index \
+            --require-hashes \
+            --only-binary=:all: \
+            --find-links "$RUNNER_TEMP/doge-auth-wheels" \
+            -r "$RUNNER_TEMP/doge-auth-test/requirements-probe-auth.txt"
+
+          echo "VERIFIED_DEPENDENCY_INSTALLATION_SUCCESS"
+
+      - name: Verify installed dependency versions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$RUNNER_TEMP/doge-auth-venv/bin/python" \
+            -I -m pip --isolated check
+
+          "$RUNNER_TEMP/doge-auth-venv/bin/python" \
+            -I - <<'PY'
+
+          from importlib.metadata import version
+          import psycopg
+
+          expected = {
+              "psycopg": "3.2.9",
+              "psycopg-binary": "3.2.9",
+              "typing-extensions": "4.16.0",
+          }
+
+          for package, required in expected.items():
+
+              actual = version(package)
+
+              if actual != required:
+                  raise RuntimeError(
+                      "INSTALLED_VERSION_MISMATCH"
+                  )
+
+              print(f"VERIFIED: {package}=={actual}")
+
+          if psycopg.pq.__impl__ != "binary":
+              raise RuntimeError(
+                  "UNEXPECTED_PSYCOPG_IMPLEMENTATION"
+              )
+
+          print("BINARY_DRIVER_VERIFIED")
+          print("INSTALLED_DEPENDENCIES_VERIFIED: 3/3")
+
+          PY
 
       - name: Validate Python syntax
         shell: bash
@@ -208,7 +387,9 @@ jobs:
         if: success()
         shell: bash
         run: |
-          echo "WORKFLOW_VERSION: 1.2"
+          echo "WORKFLOW_VERSION: 1.3"
+          echo "DEPENDENCY_HASH_ENFORCEMENT_SUCCESS"
+          echo "NEGATIVE_HASH_TEST_SUCCESS"
           echo "OFFLINE_PREFLIGHT_COMPLETED"
           echo "AUTHENTICATION_REMAINS_LOCKED"
           echo "TRADING_ENGINE_NOT_STARTED"
@@ -225,7 +406,7 @@ jobs:
       inputs.mode == 'APPROVAL_ONLY' &&
       inputs.approval == 'ALLOW_APPROVAL_TEST'
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     timeout-minutes: 2
 
@@ -240,7 +421,7 @@ jobs:
           set -euo pipefail
 
           echo "DOGE AI SCALPER PRO"
-          echo "WORKFLOW VERSION 1.2"
+          echo "WORKFLOW VERSION 1.3"
           echo "MODE: APPROVAL_ONLY"
           echo "PROTECTED_ENVIRONMENT_JOB_STARTED"
           echo "DATABASE_PASSWORD_NOT_INJECTED"
@@ -258,12 +439,11 @@ jobs:
     needs: validate-request
 
     # HARD LOCK
-    # Real authentication is not implemented
-    # in this workflow version.
+    # Real authentication remains disabled.
 
     if: ${{ false }}
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     timeout-minutes: 2
 
