@@ -1,0 +1,447 @@
+# File: .github/workflows/test-process-crash.yml
+# Commit: Add isolated process crash test V1.0
+# DOGE AI SCALPER PRO
+# Step 230.7.3.7.14.5.5.3
+
+name: Test Independent Process Crash
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: "Isolated crash test approval"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-isolated-process-crash
+  cancel-in-progress: false
+
+jobs:
+
+  isolated-crash-test:
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 5
+
+    env:
+      SUPABASE_URL: ""
+      SUPABASE_SERVICE_ROLE_KEY: ""
+      SUPABASE_URL_V2: ""
+      SUPABASE_SERVICE_ROLE_KEY_V2: ""
+      DOGE_PROBE_DB_PASSWORD: ""
+      DOGE_MARKET_START: ""
+      DOGE_PAPER_ACTIVATION: ""
+
+    steps:
+
+      - name: Validate approval
+
+        env:
+          APPROVAL: ${{ inputs.approval }}
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          test "$GITHUB_REF" = "refs/heads/main"
+
+          test "$APPROVAL" = \
+            "ALLOW_ISOLATED_CRASH_TEST"
+
+          echo "CRASH_TEST_APPROVAL_VALID"
+
+      - name: Verify isolated environment
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          test -z "$SUPABASE_URL"
+          test -z "$SUPABASE_SERVICE_ROLE_KEY"
+          test -z "$SUPABASE_URL_V2"
+          test -z "$SUPABASE_SERVICE_ROLE_KEY_V2"
+          test -z "$DOGE_PROBE_DB_PASSWORD"
+          test -z "$DOGE_MARKET_START"
+          test -z "$DOGE_PAPER_ACTIVATION"
+
+          python3 --version
+
+          echo "PRODUCTION_CREDENTIALS_NOT_INJECTED"
+
+      - name: Execute isolated Python crash test
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+
+          import json
+          import os
+          import signal
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          from pathlib import Path
+
+
+          def require(condition, message):
+
+              if not condition:
+                  raise RuntimeError(message)
+
+
+          worker_code = r'''
+          import json
+          import os
+          import sys
+          import time
+
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+
+          state_file = root / "state.json"
+          ready_file = root / "ready"
+          cleanup_file = root / "cleanup"
+
+          try:
+
+              state = {
+                  "locked": False,
+                  "worker_pid": os.getpid(),
+                  "deadline": time.monotonic() + 20
+              }
+
+              temporary = root / "state.tmp"
+
+              with temporary.open("w") as stream:
+
+                  json.dump(state, stream)
+
+                  stream.flush()
+                  os.fsync(stream.fileno())
+
+              os.replace(temporary, state_file)
+
+              ready_file.write_text("READY")
+
+              while True:
+                  time.sleep(0.1)
+
+          finally:
+
+              cleanup_file.write_text(
+                  "NORMAL_CLEANUP_EXECUTED"
+              )
+          '''
+
+
+          guard_code = r'''
+          import json
+          import os
+          import sys
+          import time
+
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+
+          state_file = root / "state.json"
+
+          (root / "guard_ready").write_text(
+              str(os.getpid())
+          )
+
+          end = time.monotonic() + 45
+
+          while time.monotonic() < end:
+
+              if not state_file.exists():
+
+                  time.sleep(0.05)
+                  continue
+
+              state = json.loads(
+                  state_file.read_text()
+              )
+
+              if time.monotonic() < state["deadline"]:
+
+                  time.sleep(0.05)
+                  continue
+
+              state["locked"] = True
+
+              state["relocked_at"] = time.monotonic()
+
+              state["guard_pid"] = os.getpid()
+
+              temporary = root / "guard.tmp"
+
+              with temporary.open("w") as stream:
+
+                  json.dump(state, stream)
+
+                  stream.flush()
+                  os.fsync(stream.fileno())
+
+              os.replace(temporary, state_file)
+
+              sys.exit(0)
+
+          sys.exit(1)
+          '''
+
+
+          def wait_for_file(path, timeout=5):
+
+              end = time.monotonic() + timeout
+
+              while time.monotonic() < end:
+
+                  if path.exists():
+                      return
+
+                  time.sleep(0.05)
+
+              raise RuntimeError(
+                  "EXPECTED_FILE_NOT_CREATED"
+              )
+
+
+          with tempfile.TemporaryDirectory(
+              prefix="doge-crash-test-"
+          ) as directory:
+
+              root = Path(directory)
+
+              worker = None
+              guard = None
+
+              try:
+
+                  guard = subprocess.Popen(
+                      [
+                          sys.executable,
+                          "-I",
+                          "-c",
+                          guard_code,
+                          directory
+                      ]
+                  )
+
+                  wait_for_file(
+                      root / "guard_ready"
+                  )
+
+                  print(
+                      "INDEPENDENT_GUARD_STARTED",
+                      flush=True
+                  )
+
+                  worker = subprocess.Popen(
+                      [
+                          sys.executable,
+                          "-I",
+                          "-c",
+                          worker_code,
+                          directory
+                      ]
+                  )
+
+                  wait_for_file(root / "ready")
+
+                  before = json.loads(
+                      (root / "state.json").read_text()
+                  )
+
+                  require(
+                      before["locked"] is False,
+                      "FIXTURE_NOT_ARMED"
+                  )
+
+                  require(
+                      before["worker_pid"] == worker.pid,
+                      "WORKER_IDENTITY_MISMATCH"
+                  )
+
+                  require(
+                      worker.pid != guard.pid,
+                      "PROCESS_ISOLATION_FAILED"
+                  )
+
+                  require(
+                      guard.poll() is None,
+                      "GUARD_NOT_RUNNING"
+                  )
+
+                  print(
+                      "ISOLATED_WORKER_ARMED",
+                      flush=True
+                  )
+
+                  require(
+                      time.monotonic() < before["deadline"],
+                      "DEADLINE_ALREADY_EXPIRED"
+                  )
+
+                  worker.kill()
+
+                  return_code = worker.wait(timeout=5)
+
+                  require(
+                      return_code == -signal.SIGKILL,
+                      "EXPECTED_SIGKILL_NOT_CONFIRMED"
+                  )
+
+                  require(
+                      not (root / "cleanup").exists(),
+                      "NORMAL_CLEANUP_WAS_EXECUTED"
+                  )
+
+                  require(
+                      time.monotonic() < before["deadline"],
+                      "CRASH_NOT_BEFORE_DEADLINE"
+                  )
+
+                  require(
+                      guard.poll() is None,
+                      "GUARD_STOPPED_WITH_WORKER"
+                  )
+
+                  print(
+                      "WORKER_SIGKILL_CONFIRMED",
+                      flush=True
+                  )
+
+                  print(
+                      "NORMAL_CLEANUP_NOT_EXECUTED",
+                      flush=True
+                  )
+
+                  after_crash = json.loads(
+                      (root / "state.json").read_text()
+                  )
+
+                  require(
+                      after_crash["locked"] is False,
+                      "UNEXPECTED_EARLY_RELOCK"
+                  )
+
+                  print(
+                      "UNLOCKED_STATE_SURVIVED_CRASH",
+                      flush=True
+                  )
+
+                  require(
+                      guard.wait(timeout=40) == 0,
+                      "INDEPENDENT_GUARD_FAILED"
+                  )
+
+                  after = json.loads(
+                      (root / "state.json").read_text()
+                  )
+
+                  require(
+                      after["locked"] is True,
+                      "AUTOMATIC_RELOCK_FAILED"
+                  )
+
+                  require(
+                      after["guard_pid"] == guard.pid,
+                      "GUARD_IDENTITY_MISMATCH"
+                  )
+
+                  require(
+                      after["worker_pid"] == worker.pid,
+                      "WORKER_EVIDENCE_CHANGED"
+                  )
+
+                  require(
+                      after["deadline"] == before["deadline"],
+                      "DEADLINE_CHANGED"
+                  )
+
+                  require(
+                      after["relocked_at"] >= before["deadline"],
+                      "RELOCK_BEFORE_DEADLINE"
+                  )
+
+                  require(
+                      not (root / "cleanup").exists(),
+                      "UNEXPECTED_WORKER_CLEANUP"
+                  )
+
+                  delay = (
+                      after["relocked_at"]
+                      - before["deadline"]
+                  )
+
+                  require(
+                      0 <= delay <= 5,
+                      "RELOCK_DELAY_EXCEEDED"
+                  )
+
+                  print(
+                      f"RELOCK_DELAY_SECONDS={delay:.3f}",
+                      flush=True
+                  )
+
+                  print(
+                      "INDEPENDENT_LOCAL_RELOCK_SUCCESS",
+                      flush=True
+                  )
+
+              finally:
+
+                  for process in (worker, guard):
+
+                      if process is not None:
+
+                          if process.poll() is None:
+
+                              process.kill()
+
+                              process.wait(timeout=5)
+
+
+          require(
+              not root.exists(),
+              "TEMPORARY_DIRECTORY_NOT_REMOVED"
+          )
+
+          print("LOCAL_FIXTURE_CLEANUP_SUCCESS")
+
+          print("PRODUCTION_DATABASE_NOT_USED")
+
+          print("REAL_MARKET_NOT_USED")
+
+          print("FINANCIAL_WRITES_NOT_PERFORMED")
+
+          print("ISOLATED_PROCESS_CRASH_TEST_SUCCESS")
+
+          PY
+
+      - name: Final safety report
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          echo "REAL_AUTHENTICATION_NOT_ENABLED"
+          echo "PRODUCTION_ENGINE_NOT_STARTED"
+          echo "LIVE_TRADING_NOT_ENABLED"
+          echo "KEEP_ALL_CONNECTIONS_LOCKED"
+          echo "PROCESS_CRASH_WORKFLOW_SUCCESS"
