@@ -1,11 +1,24 @@
 
 name: Test Probe Database Connection
 
+# DOGE AI SCALPER PRO
+# Protected Authentication Workflow V1.1
+
 on:
   workflow_dispatch:
     inputs:
+
+      mode:
+        description: "Select test mode"
+        required: true
+        default: "APPROVAL_ONLY"
+        type: choice
+        options:
+          - APPROVAL_ONLY
+          - AUTH_TEST
+
       approval:
-        description: "Enter ALLOW_ONE_AUTH_TEST"
+        description: "Enter the required approval code"
         required: true
         type: string
 
@@ -18,12 +31,108 @@ concurrency:
 
 jobs:
 
-  isolated-authentication-test:
+  validate-request:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 2
+
+    env:
+      REQUEST_MODE: ${{ inputs.mode }}
+      REQUEST_APPROVAL: ${{ inputs.approval }}
+      REQUEST_EVENT: ${{ github.event_name }}
+      REQUEST_REF: ${{ github.ref }}
+
+    steps:
+
+      - name: Validate manual request
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$REQUEST_EVENT" != "workflow_dispatch" ]]; then
+            echo "INVALID_EVENT"
+            exit 1
+          fi
+
+          if [[ "$REQUEST_REF" != "refs/heads/main" ]]; then
+            echo "INVALID_BRANCH"
+            exit 1
+          fi
+
+          case "$REQUEST_MODE" in
+
+            APPROVAL_ONLY)
+              if [[ "$REQUEST_APPROVAL" != "ALLOW_APPROVAL_TEST" ]]; then
+                echo "INVALID_APPROVAL_CODE"
+                exit 1
+              fi
+              ;;
+
+            AUTH_TEST)
+              echo "AUTH_TEST_CURRENTLY_LOCKED"
+              exit 1
+              ;;
+
+            *)
+              echo "INVALID_TEST_MODE"
+              exit 1
+              ;;
+
+          esac
+
+          echo "MANUAL_REQUEST_VALIDATED"
+          echo "MAIN_BRANCH_VERIFIED"
+          echo "AUTHENTICATION_REMAINS_LOCKED"
+
+
+  approval-only-test:
+
+    needs: validate-request
 
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      inputs.approval == 'ALLOW_ONE_AUTH_TEST'
+      inputs.mode == 'APPROVAL_ONLY' &&
+      inputs.approval == 'ALLOW_APPROVAL_TEST'
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 2
+
+    environment:
+      name: doge-probe-test
+
+    steps:
+
+      - name: Confirm environment approval
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "DOGE AI SCALPER PRO"
+          echo "WORKFLOW VERSION 1.1"
+          echo "MODE: APPROVAL_ONLY"
+          echo "PROTECTED_ENVIRONMENT_JOB_STARTED"
+          echo "DATABASE_PASSWORD_NOT_INJECTED"
+          echo "DATABASE_CONNECTIONS: ZERO"
+          echo "MARKET_REQUESTS: ZERO"
+          echo "FINANCIAL_WRITES: ZERO"
+          echo "PRODUCTION_RPC_CALLS: ZERO"
+          echo "TRADING_ENGINE_NOT_STARTED"
+          echo "AUTH_TEST_REMAINS_LOCKED"
+          echo "APPROVAL_ONLY_TEST_SUCCESS"
+
+
+  isolated-authentication-test:
+
+    needs: validate-request
+
+    # Hard lock.
+    # Authentication requires a separately reviewed
+    # workflow update before this job can run.
+
+    if: ${{ false }}
 
     runs-on: ubuntu-latest
 
@@ -43,12 +152,12 @@ jobs:
     steps:
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.11"
 
