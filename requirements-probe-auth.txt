@@ -1,0 +1,9 @@
+
+# DOGE AI SCALPER PRO
+# Isolated authentication dependencies V1.3
+# SHA-256 verification pending
+# Not approved for real authentication
+
+psycopg==3.2.9
+psycopg-binary==3.2.9
+typing-extensions==4.16.0
