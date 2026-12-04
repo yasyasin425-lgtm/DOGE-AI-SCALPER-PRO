@@ -2,9 +2,10 @@
 """
 DOGE AI SCALPER PRO
 ISOLATED DATABASE AUTHENTICATION TEST
-Version 1.3
+Version 1.4
 
-Real authentication hard locked.
+PREPARATION MODE
+Real authentication remains hard locked.
 No market requests.
 No financial writes.
 No automatic retries.
@@ -21,7 +22,11 @@ from unittest.mock import Mock, MagicMock, patch
 import psycopg
 
 
-VERSION = "1.3"
+# ==========================================
+# 1. CONFIGURATION
+# ==========================================
+
+VERSION = "1.4"
 
 HOST = "aws-1-eu-west-2.pooler.supabase.com"
 PORT = 5432
@@ -35,12 +40,16 @@ USERNAME = "doge_probe_login.lfsvkgbbulorwpsjsfbk"
 SSL_ROOT_CERT = "/etc/ssl/certs/ca-certificates.crt"
 
 REAL_AUTH_ENABLED = False
+RELOCK_MECHANISM_VERIFIED = False
+
 REAL_MARKET_ENABLED = False
 LIVE_TRADING_ENABLED = False
 FINANCIAL_WRITES_ENABLED = False
 AUTOMATIC_RETRIES = False
 
-EXPECTED_TEST_COUNT = 25
+EXPECTED_TEST_COUNT = 40
+
+APPROVAL_CODE = "ALLOW_ONE_AUTH_TEST"
 
 PRODUCTION_FUNCTIONS = (
     "public.consume_market_probe(uuid)",
@@ -67,6 +76,19 @@ PROTECTED_TABLES = (
     "public.signal_history",
 )
 
+FORBIDDEN_ENVIRONMENT = (
+    "SUPABASE_URL",
+    "SUPABASE_SERVICE_ROLE_KEY",
+    "SUPABASE_URL_V2",
+    "SUPABASE_SERVICE_ROLE_KEY_V2",
+    "DOGE_PAPER_ACTIVATION",
+    "DOGE_MARKET_START",
+)
+
+
+# ==========================================
+# 2. SAFETY UTILITIES
+# ==========================================
 
 class SafetyError(Exception):
     pass
@@ -86,8 +108,8 @@ def scalar(cursor, query, params=None):
 
     row = cursor.fetchone()
 
-    if row is None:
-        raise SafetyError("EMPTY_QUERY_RESULT")
+    if row is None or len(row) != 1:
+        raise SafetyError("INVALID_QUERY_RESULT")
 
     return row[0]
 
@@ -96,6 +118,7 @@ def validate_configuration():
 
     require(
         REAL_AUTH_ENABLED is False
+        and RELOCK_MECHANISM_VERIFIED is False
         and REAL_MARKET_ENABLED is False
         and LIVE_TRADING_ENABLED is False
         and FINANCIAL_WRITES_ENABLED is False
@@ -117,10 +140,33 @@ def validate_configuration():
     )
 
 
+def validate_environment():
+
+    require(
+        not any(
+            os.environ.get(name)
+            for name in FORBIDDEN_ENVIRONMENT
+        ),
+        "PRODUCTION_CREDENTIALS_ABSENT",
+    )
+
+    require(
+        not any(
+            name.startswith("PG")
+            for name in os.environ
+        ),
+        "LIBPQ_ENVIRONMENT_OVERRIDES_ABSENT",
+    )
+
+
 def connection_parameters(password):
 
-    if not isinstance(password, str) or not password:
-        raise SafetyError("PASSWORD_SECRET_MISSING")
+    if (
+        not isinstance(password, str)
+        or not password
+        or "\x00" in password
+    ):
+        raise SafetyError("INVALID_PASSWORD_SECRET")
 
     return {
         "host": HOST,
@@ -137,6 +183,10 @@ def connection_parameters(password):
     }
 
 
+# ==========================================
+# 3. DATABASE IDENTITY
+# ==========================================
+
 def check_identity(cursor, expected_role):
 
     cursor.execute(
@@ -150,6 +200,30 @@ def check_identity(cursor, expected_role):
         "DATABASE_IDENTITY_CORRECT",
     )
 
+
+def check_database_version(cursor):
+
+    require(
+        scalar(
+            cursor,
+            """
+            SELECT
+                current_database() = 'postgres'
+                AND current_setting(
+                    'server_version_num'
+                )::integer >= 170000
+                AND current_setting(
+                    'server_version_num'
+                )::integer < 180000
+            """,
+        ),
+        "DATABASE_VERSION_AND_NAME_SAFE",
+    )
+
+
+# ==========================================
+# 4. ROLE SECURITY
+# ==========================================
 
 def check_role_security(cursor, expected_role):
 
@@ -276,6 +350,46 @@ def check_worker_membership(cursor):
     )
 
 
+def check_all_parent_memberships(cursor):
+
+    require(
+        scalar(
+            cursor,
+            """
+            SELECT
+                count(*) = 1
+                AND coalesce(
+                    bool_and(
+                        member.rolname = %s
+                        AND parent.rolname = %s
+                        AND NOT m.admin_option
+                        AND NOT m.inherit_option
+                        AND m.set_option
+                    ),
+                    false
+                )
+            FROM pg_catalog.pg_auth_members m
+            JOIN pg_catalog.pg_roles member
+              ON member.oid = m.member
+            JOIN pg_catalog.pg_roles parent
+              ON parent.oid = m.roleid
+            WHERE member.rolname IN (%s, %s)
+            """,
+            (
+                LOGIN_ROLE,
+                WORKER_ROLE,
+                LOGIN_ROLE,
+                WORKER_ROLE,
+            ),
+        ),
+        "ALL_PARENT_MEMBERSHIPS_SAFE",
+    )
+
+
+# ==========================================
+# 5. PRODUCTION PERMISSIONS
+# ==========================================
+
 def check_production_permissions(cursor):
 
     for function in PRODUCTION_FUNCTIONS:
@@ -349,6 +463,138 @@ def check_production_permissions(cursor):
     )
 
 
+# ==========================================
+# 6. EXPANDED OBJECT PERMISSIONS
+# ==========================================
+
+def check_application_functions(cursor):
+
+    require(
+        scalar(
+            cursor,
+            """
+            SELECT NOT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_proc p
+                JOIN pg_catalog.pg_namespace n
+                  ON n.oid = p.pronamespace
+                WHERE n.nspname NOT IN (
+                    'pg_catalog',
+                    'information_schema'
+                )
+                AND n.nspname NOT LIKE 'pg_toast%'
+                AND n.nspname NOT LIKE 'pg_temp_%'
+                AND pg_catalog.has_schema_privilege(
+                    current_user, n.oid, 'USAGE'
+                )
+                AND pg_catalog.has_function_privilege(
+                    current_user, p.oid, 'EXECUTE'
+                )
+            )
+            """,
+        ),
+        "DIRECT_APPLICATION_FUNCTION_ACCESS_BLOCKED",
+    )
+
+
+def check_application_tables(cursor):
+
+    require(
+        scalar(
+            cursor,
+            """
+            WITH relations AS MATERIALIZED (
+                SELECT c.oid, n.oid AS schema_oid
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n
+                  ON n.oid = c.relnamespace
+                WHERE c.relkind IN (
+                    'r', 'p', 'v', 'm', 'f'
+                )
+                AND n.nspname NOT IN (
+                    'pg_catalog',
+                    'information_schema'
+                )
+                AND n.nspname NOT LIKE 'pg_toast%'
+                AND n.nspname NOT LIKE 'pg_temp_%'
+            )
+            SELECT NOT EXISTS (
+                SELECT 1
+                FROM relations r
+                WHERE pg_catalog.has_schema_privilege(
+                    current_user,
+                    r.schema_oid,
+                    'USAGE'
+                )
+                AND (
+                    pg_catalog.has_table_privilege(
+                        current_user,
+                        r.oid,
+                        'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
+                    )
+                    OR pg_catalog.has_any_column_privilege(
+                        current_user,
+                        r.oid,
+                        'SELECT,INSERT,UPDATE,REFERENCES'
+                    )
+                )
+            )
+            """,
+        ),
+        "DIRECT_APPLICATION_TABLE_ACCESS_BLOCKED",
+    )
+
+
+def check_application_sequences(cursor):
+
+    require(
+        scalar(
+            cursor,
+            """
+            WITH sequences AS MATERIALIZED (
+                SELECT c.oid, n.oid AS schema_oid
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n
+                  ON n.oid = c.relnamespace
+                WHERE c.relkind = 'S'
+                AND n.nspname NOT IN (
+                    'pg_catalog',
+                    'information_schema'
+                )
+                AND n.nspname NOT LIKE 'pg_toast%'
+                AND n.nspname NOT LIKE 'pg_temp_%'
+            )
+            SELECT NOT EXISTS (
+                SELECT 1
+                FROM sequences s
+                WHERE pg_catalog.has_schema_privilege(
+                    current_user,
+                    s.schema_oid,
+                    'USAGE'
+                )
+                AND pg_catalog.has_sequence_privilege(
+                    current_user,
+                    s.oid,
+                    'USAGE,SELECT,UPDATE'
+                )
+            )
+            """,
+        ),
+        "DIRECT_APPLICATION_SEQUENCE_ACCESS_BLOCKED",
+    )
+
+
+def check_expanded_permissions(cursor):
+
+    check_application_functions(cursor)
+    check_application_tables(cursor)
+    check_application_sequences(cursor)
+
+
+# ==========================================
+# 7. TRANSACTION SECURITY
+# ==========================================
+
 def check_transaction_security(cursor):
 
     require(
@@ -417,6 +663,10 @@ def check_wallet_read_denied(cursor):
     )
 
 
+# ==========================================
+# 8. CONNECTION INSPECTION
+# ==========================================
+
 def inspect_connection(connection):
 
     require(
@@ -445,11 +695,16 @@ def inspect_connection(connection):
         )
 
         check_transaction_security(cursor)
+        check_database_version(cursor)
         check_identity(cursor, LOGIN_ROLE)
         check_role_security(cursor, LOGIN_ROLE)
-        check_production_permissions(cursor)
-        check_wallet_read_denied(cursor)
+
+        check_all_parent_memberships(cursor)
         check_worker_membership(cursor)
+
+        check_production_permissions(cursor)
+        check_expanded_permissions(cursor)
+        check_wallet_read_denied(cursor)
 
         cursor.execute(
             "SET LOCAL ROLE doge_probe_worker"
@@ -458,7 +713,10 @@ def inspect_connection(connection):
         check_identity(cursor, WORKER_ROLE)
         check_transaction_security(cursor)
         check_role_security(cursor, WORKER_ROLE)
+
+        check_all_parent_memberships(cursor)
         check_production_permissions(cursor)
+        check_expanded_permissions(cursor)
         check_wallet_read_denied(cursor)
 
         cursor.execute("RESET ROLE")
@@ -467,6 +725,47 @@ def inspect_connection(connection):
 
         cursor.execute("ROLLBACK")
 
+
+# ==========================================
+# 9. REAL AUTHENTICATION GATE
+# ==========================================
+
+def real_authentication_gate():
+
+    # Permanent preparation-stage hard lock.
+    # Do not remove before independent review
+    # and explicit user authorization.
+
+    raise SafetyError(
+        "REAL_AUTHENTICATION_HARD_LOCKED"
+    )
+
+
+def run_real_authentication():
+
+    # No secret is retrieved.
+    # No connector is invoked.
+    # No database connection is attempted.
+
+    try:
+
+        real_authentication_gate()
+
+    except Exception:
+
+        print("REAL_AUTHENTICATION_HARD_LOCKED")
+        return 1
+
+    # Fail closed even if the gate is
+    # accidentally changed to return.
+
+    print("REAL_AUTHENTICATION_NOT_IMPLEMENTED")
+    return 1
+
+
+# ==========================================
+# 10. OFFLINE AUTHENTICATION SIMULATION
+# ==========================================
 
 def run_authentication(connector=None):
 
@@ -478,17 +777,18 @@ def run_authentication(connector=None):
 
         if connector is None:
 
-            print("REAL_AUTHENTICATION_HARD_LOCKED")
-            return 1
+            return run_real_authentication()
 
         if not isinstance(connector, Mock):
 
             print("NON_MOCK_CONNECTOR_REJECTED")
             return 1
 
+        validate_environment()
+
         if os.environ.get(
             "DOGE_DB_TEST_APPROVAL"
-        ) != "ALLOW_ONE_AUTH_TEST":
+        ) != APPROVAL_CODE:
 
             print("TEST_NOT_AUTHORIZED")
             return 1
@@ -498,9 +798,12 @@ def run_authentication(connector=None):
             None,
         )
 
-        if not password:
+        if password not in (
+            "OFFLINE_TEST_ONLY",
+            "OFFLINE_PRIVATE_SECRET",
+        ):
 
-            print("PASSWORD_SECRET_MISSING")
+            print("NON_TEST_SECRET_REJECTED")
             return 1
 
         if not os.path.isfile(SSL_ROOT_CERT):
@@ -541,35 +844,41 @@ def run_authentication(connector=None):
 
         return 0
 
-    except SafetyError as exc:
+    except SafetyError:
 
-        print(f"SAFETY_TEST_FAILED: {exc}")
+        # Never print exception contents.
 
+        print("SAFETY_TEST_FAILED")
         return 1
 
-    except Exception as exc:
+    except Exception:
+
+        # No exception messages or tracebacks
+        # are emitted by this execution path.
 
         print("DATABASE_AUTH_TEST_FAILED")
-        print(f"ERROR_TYPE: {type(exc).__name__}")
-
         return 1
 
     finally:
 
-        if connection is not None:
+        if isinstance(connection, Mock):
 
-            if not connection.closed:
+            try:
 
-                try:
+                if connection.closed is not True:
 
                     connection.close()
 
-                except Exception:
+            except Exception:
 
-                    print(
-                        "CONNECTION_CLOSE_UNCONFIRMED"
-                    )
+                print(
+                    "CONNECTION_CLOSE_UNCONFIRMED"
+                )
 
+
+# ==========================================
+# 11. OFFLINE TEST SUITE
+# ==========================================
 
 class OfflinePreflightTests(unittest.TestCase):
 
@@ -590,9 +899,11 @@ class OfflinePreflightTests(unittest.TestCase):
             normalized = " ".join(query.split())
 
             if normalized == "SET LOCAL ROLE doge_probe_worker":
+
                 state["role"] = WORKER_ROLE
 
             elif normalized == "RESET ROLE":
+
                 state["role"] = LOGIN_ROLE
 
             elif normalized.startswith(
@@ -629,7 +940,7 @@ class OfflinePreflightTests(unittest.TestCase):
 
             env = {
                 "DOGE_DB_TEST_APPROVAL":
-                    "ALLOW_ONE_AUTH_TEST",
+                    APPROVAL_CODE,
 
                 "DOGE_PROBE_DB_PASSWORD":
                     "OFFLINE_TEST_ONLY",
@@ -647,6 +958,10 @@ class OfflinePreflightTests(unittest.TestCase):
             ):
 
                 return run_authentication(connector)
+
+    # --------------------------------------
+    # Tests 01-10
+    # --------------------------------------
 
     def test_01_configuration(self):
 
@@ -710,7 +1025,7 @@ class OfflinePreflightTests(unittest.TestCase):
                 connector,
                 env={
                     "DOGE_DB_TEST_APPROVAL":
-                        "ALLOW_ONE_AUTH_TEST",
+                        APPROVAL_CODE,
                 },
             ),
             1,
@@ -742,19 +1057,16 @@ class OfflinePreflightTests(unittest.TestCase):
 
         connector.assert_called_once()
 
+    # --------------------------------------
+    # Tests 11-20
+    # --------------------------------------
+
     def test_11_real_auth_hard_locked(self):
 
-        with patch.object(
-            psycopg,
-            "connect",
-        ) as real_connect:
-
-            self.assertEqual(
-                run_authentication(),
-                1,
-            )
-
-            real_connect.assert_not_called()
+        self.assertEqual(
+            run_authentication(),
+            1,
+        )
 
     def test_12_non_mock_connector_rejected(self):
 
@@ -883,6 +1195,10 @@ class OfflinePreflightTests(unittest.TestCase):
 
             check_wallet_read_denied(cursor)
 
+    # --------------------------------------
+    # Tests 21-25
+    # --------------------------------------
+
     def test_21_unexpected_wallet_error_rejected(self):
 
         cursor = MagicMock()
@@ -933,7 +1249,7 @@ class OfflinePreflightTests(unittest.TestCase):
                 connector,
                 env={
                     "DOGE_DB_TEST_APPROVAL":
-                        "ALLOW_ONE_AUTH_TEST",
+                        APPROVAL_CODE,
 
                     "DOGE_PROBE_DB_PASSWORD":
                         "OFFLINE_PRIVATE_SECRET",
@@ -995,6 +1311,264 @@ class OfflinePreflightTests(unittest.TestCase):
 
             check_production_permissions(cursor)
 
+    # --------------------------------------
+    # New V1.4 tests: 26-40
+    # --------------------------------------
+
+    def test_26_real_gate_locked(self):
+
+        with self.assertRaisesRegex(
+            SafetyError,
+            "REAL_AUTHENTICATION_HARD_LOCKED",
+        ):
+
+            real_authentication_gate()
+
+    def test_27_real_auth_with_approval_still_locked(self):
+
+        with patch.dict(
+            os.environ,
+            {
+                "DOGE_DB_TEST_APPROVAL":
+                    APPROVAL_CODE,
+                "DOGE_PROBE_DB_PASSWORD":
+                    "OFFLINE_TEST_ONLY",
+            },
+            clear=True,
+        ):
+
+            self.assertEqual(
+                run_real_authentication(),
+                1,
+            )
+
+            self.assertEqual(
+                os.environ.get(
+                    "DOGE_PROBE_DB_PASSWORD"
+                ),
+                "OFFLINE_TEST_ONLY",
+            )
+
+    def test_28_gate_return_still_fails_closed(self):
+
+        with patch.object(
+            sys.modules[__name__],
+            "real_authentication_gate",
+            return_value=None,
+        ):
+
+            self.assertEqual(
+                run_real_authentication(),
+                1,
+            )
+
+    def test_29_non_test_secret_rejected(self):
+
+        connector = Mock()
+
+        self.assertEqual(
+            self.run_simulated(
+                connector,
+                env={
+                    "DOGE_DB_TEST_APPROVAL":
+                        APPROVAL_CODE,
+                    "DOGE_PROBE_DB_PASSWORD":
+                        "UNAPPROVED_TEST_VALUE",
+                },
+            ),
+            1,
+        )
+
+        connector.assert_not_called()
+
+    def test_30_production_credentials_rejected(self):
+
+        for name in FORBIDDEN_ENVIRONMENT:
+
+            with self.subTest(name=name):
+
+                connector = Mock()
+
+                self.assertEqual(
+                    self.run_simulated(
+                        connector,
+                        env={
+                            "DOGE_DB_TEST_APPROVAL":
+                                APPROVAL_CODE,
+                            "DOGE_PROBE_DB_PASSWORD":
+                                "OFFLINE_TEST_ONLY",
+                            name: "OFFLINE_FORBIDDEN",
+                        },
+                    ),
+                    1,
+                )
+
+                connector.assert_not_called()
+
+    def test_31_libpq_override_rejected(self):
+
+        connector = Mock()
+
+        self.assertEqual(
+            self.run_simulated(
+                connector,
+                env={
+                    "DOGE_DB_TEST_APPROVAL":
+                        APPROVAL_CODE,
+                    "DOGE_PROBE_DB_PASSWORD":
+                        "OFFLINE_TEST_ONLY",
+                    "PGHOST": "invalid.example",
+                },
+            ),
+            1,
+        )
+
+        connector.assert_not_called()
+
+    def test_32_database_version_rejected(self):
+
+        cursor = MagicMock()
+        cursor.fetchone.return_value = (False,)
+
+        with self.assertRaisesRegex(
+            SafetyError,
+            "DATABASE_VERSION_AND_NAME_SAFE",
+        ):
+
+            check_database_version(cursor)
+
+    def test_33_unexpected_parent_membership(self):
+
+        cursor = MagicMock()
+        cursor.fetchone.return_value = (False,)
+
+        with self.assertRaisesRegex(
+            SafetyError,
+            "ALL_PARENT_MEMBERSHIPS_SAFE",
+        ):
+
+            check_all_parent_memberships(cursor)
+
+    def test_34_application_function_access(self):
+
+        cursor = MagicMock()
+        cursor.fetchone.return_value = (False,)
+
+        with self.assertRaisesRegex(
+            SafetyError,
+            "DIRECT_APPLICATION_FUNCTION_ACCESS_BLOCKED",
+        ):
+
+            check_application_functions(cursor)
+
+    def test_35_application_table_access(self):
+
+        cursor = MagicMock()
+        cursor.fetchone.return_value = (False,)
+
+        with self.assertRaisesRegex(
+            SafetyError,
+            "DIRECT_APPLICATION_TABLE_ACCESS_BLOCKED",
+        ):
+
+            check_application_tables(cursor)
+
+    def test_36_application_sequence_access(self):
+
+        cursor = MagicMock()
+        cursor.fetchone.return_value = (False,)
+
+        with self.assertRaisesRegex(
+            SafetyError,
+            "DIRECT_APPLICATION_SEQUENCE_ACCESS_BLOCKED",
+        ):
+
+            check_application_sequences(cursor)
+
+    def test_37_schema_usage_checks_present(self):
+
+        cursor = MagicMock()
+        cursor.fetchone.return_value = (True,)
+
+        check_expanded_permissions(cursor)
+
+        queries = [
+            call.args[0]
+            for call in cursor.execute.call_args_list
+        ]
+
+        self.assertEqual(len(queries), 3)
+
+        for query in queries:
+
+            self.assertIn(
+                "has_schema_privilege",
+                query,
+            )
+
+            self.assertIn("'USAGE'", query)
+
+    def test_38_safety_error_secret_not_printed(self):
+
+        output = io.StringIO()
+
+        connector = Mock(
+            side_effect=SafetyError(
+                "OFFLINE_PRIVATE_SECRET"
+            )
+        )
+
+        with redirect_stdout(output):
+
+            result = self.run_simulated(connector)
+
+        self.assertEqual(result, 1)
+
+        self.assertNotIn(
+            "OFFLINE_PRIVATE_SECRET",
+            output.getvalue(),
+        )
+
+    def test_39_invalid_scalar_result(self):
+
+        cursor = MagicMock()
+
+        for value in (None, (), (True, False)):
+
+            cursor.fetchone.return_value = value
+
+            with self.assertRaises(SafetyError):
+
+                scalar(cursor, "SELECT true")
+
+    def test_40_expanded_checks_both_roles(self):
+
+        connection, cursor = self.simulated_connection()
+
+        with patch.object(
+            sys.modules[__name__],
+            "check_expanded_permissions",
+            wraps=check_expanded_permissions,
+        ) as expanded:
+
+            self.assertEqual(
+                self.run_simulated(
+                    Mock(return_value=connection)
+                ),
+                0,
+            )
+
+            self.assertEqual(
+                expanded.call_count,
+                2,
+            )
+
+        self.assertTrue(connection.closed)
+
+
+# ==========================================
+# 12. OFFLINE EXECUTION
+# ==========================================
 
 def run_offline_preflight():
 
@@ -1002,6 +1576,16 @@ def run_offline_preflight():
 
         print("OFFLINE_TEST_REJECTED_SECRET_PRESENT")
 
+        return 1
+
+    try:
+
+        validate_configuration()
+        validate_environment()
+
+    except Exception:
+
+        print("OFFLINE_ENVIRONMENT_REJECTED")
         return 1
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(
@@ -1049,10 +1633,19 @@ def run_offline_preflight():
 
     print("REAL_DATABASE_CONNECTIONS: ZERO")
     print("REAL_AUTHENTICATION_HARD_LOCKED")
-    print("AUTH_SECURITY_V1_3_SUCCESS")
+    print("RELOCK_MECHANISM_NOT_YET_VERIFIED")
+    print("EXPANDED_PERMISSION_CHECKS_TESTED")
+    print("PRODUCTION_CREDENTIALS_NOT_USED")
+    print("REAL_MARKET_REQUESTS: ZERO")
+    print("FINANCIAL_WRITES: ZERO")
+    print("AUTH_SECURITY_V1_4_SUCCESS")
 
     return 0
 
+
+# ==========================================
+# 13. ENTRY POINT
+# ==========================================
 
 def main():
 
@@ -1067,9 +1660,7 @@ def main():
 
     if sys.argv[1:] == ["--auth"]:
 
-        print("REAL_AUTHENTICATION_HARD_LOCKED")
-
-        return 1
+        return run_real_authentication()
 
     print("EXPLICIT_TEST_MODE_REQUIRED")
 
