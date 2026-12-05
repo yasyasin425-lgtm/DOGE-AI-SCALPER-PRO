@@ -1,9 +1,9 @@
 # File: .github/workflows/test-tls-local-v15.yml
-# Commit: Fix TLS integration workflow V1.5.1
+# Commit: Fix TLS SIGPIPE readiness workflow V1.5.2
 # DOGE AI SCALPER PRO
-# Step 230.7.3.7.14.6.6.5.2
+# Step 230.7.3.7.14.6.6.5.3
 
-name: Test Local TLS Security V1.5.1
+name: Test Local TLS Security V1.5.2
 
 on:
   workflow_dispatch:
@@ -156,16 +156,20 @@ jobs:
         run: |
           set -euo pipefail
 
+          umask 077
+
           WORK="$RUNNER_TEMP/doge-tls-v15"
 
           mkdir -p "$WORK/source"
           mkdir -p "$WORK/wheels"
           mkdir -p "$WORK/tls-output"
+          mkdir -p "$WORK/readiness"
 
           chmod 700 "$WORK"
           chmod 755 "$WORK/source"
           chmod 755 "$WORK/wheels"
           chmod 700 "$WORK/tls-output"
+          chmod 700 "$WORK/readiness"
 
           for file in \
             test_probe_db_connection.py \
@@ -449,34 +453,59 @@ jobs:
           echo "EXPIRED_TLS_SERVER_CONTAINER_CREATED"
 
       # ====================================
-      # 10. VERIFY BOTH SERVERS
+      # 10. SIGPIPE-SAFE SERVER READINESS
       # ====================================
 
-      - name: Verify TLS server readiness
+      - name: Verify TLS server readiness without SIGPIPE
         shell: bash
         run: |
           set -euo pipefail
+
+          umask 077
+
+          WORK="$RUNNER_TEMP/doge-tls-v15"
 
           VALID="doge-tls-valid-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
           EXPIRED="doge-tls-expired-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
+          test -d "$WORK/readiness"
+
           wait_server() {
 
             local container="$1"
             local port="$2"
+            local certificate_marker="$3"
+
+            local logfile="$WORK/readiness/$container.log"
+            local query_result=""
+            local running=""
             local ready=0
 
             for attempt in $(seq 1 90)
             do
-              test "$(docker inspect "$container" \
-                --format '{{.State.Running}}')" = "true"
 
-              if docker logs "$container" 2>&1 \
-                | grep -Fxq \
-                "LOCAL_TLS_SERVER_PREPARATION_SUCCESS"
+              running="$(docker inspect \
+                "$container" \
+                --format '{{.State.Running}}')"
+
+              test "$running" = "true"
+
+              # Read all Docker logs before grep.
+              # No early-closing pipeline.
+
+              docker logs "$container" \
+                > "$logfile" 2>&1
+
+              if grep -Fxq \
+                "LOCAL_TLS_SERVER_PREPARATION_SUCCESS" \
+                "$logfile"
               then
-                if docker exec "$container" \
+
+                # Capture the complete SQL result.
+                # Preserve the psql exit status.
+
+                if query_result="$(docker exec "$container" \
                   psql -X \
                     -h /tmp/doge-pg-socket \
                     -p "$port" \
@@ -485,39 +514,91 @@ jobs:
                     -At \
                     -v ON_ERROR_STOP=1 \
                     -c "SELECT 1" \
-                    2>/dev/null | grep -Fxq 1
+                    2>/dev/null)"
                 then
-                  ready=1
-                  break
+
+                  if [ "$query_result" = "1" ]; then
+
+                    ready=1
+
+                    break
+
+                  fi
+
                 fi
+
               fi
 
               sleep 1
+
             done
 
             test "$ready" -eq 1
+
+            # Refresh the complete log snapshot.
+
+            docker logs "$container" \
+              > "$logfile" 2>&1
+
+            grep -Fxq \
+              "LOCAL_TLS_SERVER_PREPARATION_SUCCESS" \
+              "$logfile"
+
+            grep -Fxq \
+              "$certificate_marker" \
+              "$logfile"
+
+            grep -Fxq \
+              "SERVER_TLS_CONFIGURATION_VERIFIED" \
+              "$logfile"
+
+            grep -Fxq \
+              "LOCAL_ROLE_SECURITY_VERIFIED" \
+              "$logfile"
+
+            grep -Fxq \
+              "LOCAL_WALLET_INITIAL_STATE_VERIFIED" \
+              "$logfile"
 
             docker exec "$container" \
               bash -ec '
                 test "$(ls -1 /sys/class/net)" = "lo"
                 test "$(id -u)" -ne 0
               '
+
+            # Confirm the foreground server is running.
+
+            docker exec "$container" \
+              bash -ec '
+                test "$(cat /var/lib/postgresql/data/postmaster.pid \
+                  | sed -n "1p")" = "1"
+              '
+
+            echo "SERVER_READINESS_VERIFIED: $port"
+
+            echo "SERVER_CERTIFICATE_MARKER_VERIFIED: $port"
+
           }
 
-          wait_server "$VALID" 55432
-          wait_server "$EXPIRED" 55433
+          wait_server \
+            "$VALID" \
+            55432 \
+            "VALID_SERVER_CERTIFICATE_VERIFIED"
 
-          docker logs "$VALID" 2>&1 \
-            | grep -Fxq \
-              "VALID_SERVER_CERTIFICATE_VERIFIED"
-
-          docker logs "$EXPIRED" 2>&1 \
-            | grep -Fxq \
-              "EXPIRED_SERVER_CERTIFICATE_VERIFIED"
+          wait_server \
+            "$EXPIRED" \
+            55433 \
+            "EXPIRED_SERVER_CERTIFICATE_VERIFIED"
 
           echo "TRUSTED_TLS_SERVER_READY"
+
           echo "EXPIRED_TLS_SERVER_READY"
+
           echo "BOTH_SERVERS_NETWORK_ISOLATED"
+
+          echo "COMPLETE_DOCKER_LOG_CAPTURE_VERIFIED"
+
+          echo "SIGPIPE_SAFE_READINESS_SUCCESS"
 
       # ====================================
       # 11. INDEPENDENT CERTIFICATE CHECK
@@ -598,8 +679,9 @@ jobs:
                 exit 1
               fi
 
-              printf "%s\n" "$OUTPUT" \
-                | grep -qi "certificate has expired"
+              grep -qi \
+                "certificate has expired" \
+                <<< "$OUTPUT"
             '
 
           echo "SERVER_CERTIFICATE_FILES_MATCH"
@@ -828,20 +910,32 @@ jobs:
 
           EXPIRED="doge-tls-expired-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
-          for container in "$VALID" "$EXPIRED"
+          CLIENT="doge-tls-client-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          for container in "$VALID" "$EXPIRED" "$CLIENT"
           do
             if docker container inspect \
               "$container" >/dev/null 2>&1
             then
+
+              docker inspect "$container" \
+                --format 'Status={{.State.Status}} ExitCode={{.State.ExitCode}}' \
+                || true
+
               docker logs --tail 100 "$container" \
                 2>&1 || true
 
-              docker exec "$container" \
-                sh -c '
-                  if [ -f /var/lib/postgresql/data/bootstrap.log ]; then
-                    tail -n 50 /var/lib/postgresql/data/bootstrap.log
-                  fi
-                ' 2>&1 || true
+              if [ "$container" != "$CLIENT" ]; then
+
+                docker exec "$container" \
+                  sh -c '
+                    if [ -f /var/lib/postgresql/data/bootstrap.log ]; then
+                      tail -n 50 /var/lib/postgresql/data/bootstrap.log
+                    fi
+                  ' 2>&1 || true
+
+              fi
+
             fi
           done
 
@@ -891,6 +985,7 @@ jobs:
           echo "TEMPORARY_CERTIFICATES_REMOVED"
           echo "TEMPORARY_PRIVATE_KEYS_REMOVED"
           echo "LOCAL_DATABASE_FILES_REMOVED"
+          echo "TEMPORARY_READINESS_LOGS_REMOVED"
           echo "TLS_RESOURCE_CLEANUP_SUCCESS"
 
       # ====================================
@@ -905,6 +1000,10 @@ jobs:
 
           echo "AUTH_SECURITY_VERSION: 1.5"
           echo "TLS_TEST_VERSION: 1.5.1"
+          echo "TLS_WORKFLOW_VERSION: 1.5.2"
+
+          echo "SIGPIPE_SAFE_READINESS_SUCCESS"
+          echo "COMPLETE_DOCKER_LOG_CAPTURE_VERIFIED"
 
           echo "REGRESSION_TESTS_PASSED: 60/60"
           echo "REAL_TLS_TESTS_PASSED: 8/8"
@@ -936,4 +1035,4 @@ jobs:
           echo "TRADING_ENGINE_NOT_STARTED"
           echo "KEEP_ALL_CONNECTIONS_LOCKED"
 
-          echo "TLS_LOCAL_V151_WORKFLOW_SUCCESS"
+          echo "TLS_LOCAL_V152_WORKFLOW_SUCCESS"
