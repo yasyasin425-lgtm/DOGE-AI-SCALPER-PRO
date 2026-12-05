@@ -1,17 +1,8 @@
 
 # File: test_relock_tls_v15.py
-# Commit: Add isolated psycopg TLS crash relock tests V1.5
+# Commit: Fix TLS crash relock SQL expiration V1.5.1
 # DOGE AI SCALPER PRO
-# Step 230.7.3.7.14.6.7.4
-
-"""
-Real psycopg TLS crash and independent relock test.
-
-Isolated local PostgreSQL only.
-No production authentication.
-No market requests.
-No production financial writes.
-"""
+# Step 230.7.3.7.14.6.7.6.1
 
 import argparse
 import json
@@ -23,8 +14,10 @@ import tempfile
 import time
 
 from pathlib import Path
+from datetime import datetime
 
 import psycopg
+from psycopg import sql
 
 import probe_auth_local as auth
 import probe_relock_guard as guard
@@ -36,7 +29,7 @@ import run_relock_guard_v15 as runner
 # 1. CONFIGURATION
 # ==========================================
 
-VERSION = "1.5"
+VERSION = "1.5.1"
 
 REAL_AUTH_ENABLED = False
 REAL_MARKET_ENABLED = False
@@ -45,47 +38,52 @@ FINANCIAL_WRITES_ENABLED = False
 AUTOMATIC_RETRIES = False
 
 APPROVAL = "ALLOW_ISOLATED_RELOCK_TLS_V15"
-
 APPROVAL_ENV = "DOGE_RELOCK_TLS_APPROVAL"
 
 SOURCE = Path(__file__).resolve().parent
-
 STATE_ROOT = Path("/runtime")
 
 AUTHORIZATION_SECONDS = 45
-
 READY_TIMEOUT = 12
-
 RELOCK_TIMEOUT = 80
-
 POLL_INTERVAL = 0.1
-
 MAX_RELOCK_DELAY_SECONDS = 15
 
 WORKER_READY = "worker_ready.json"
-
 SURVIVOR_READY = "survivor_ready.json"
 
 
 # ==========================================
-# 2. TEST ERRORS
+# 2. SECURITY ERRORS
 # ==========================================
 
 class IntegrationTestError(Exception):
-
     pass
 
 
 def require(condition, label):
-
     if condition is not True:
-
         raise IntegrationTestError(label)
 
 
 def marker(message):
-
     print(message, flush=True)
+
+
+def report_error(error):
+    marker(
+        "RELOCK_TLS_V15_TEST_FAILED: "
+        + type(error).__name__
+    )
+
+    if isinstance(error, IntegrationTestError):
+        marker("FAILED_CHECK: " + str(error))
+
+    if isinstance(error, psycopg.Error):
+        marker(
+            "DATABASE_SQLSTATE: "
+            + str(error.sqlstate or "UNKNOWN")
+        )
 
 
 # ==========================================
@@ -95,7 +93,6 @@ def marker(message):
 def validate_runtime():
 
     relock.validate_runtime()
-
     runner.validate_runtime()
 
     require(
@@ -113,8 +110,7 @@ def validate_runtime():
     )
 
     require(
-        os.environ.get(APPROVAL_ENV)
-        == APPROVAL,
+        os.environ.get(APPROVAL_ENV) == APPROVAL,
         "TEST_APPROVAL_REQUIRED"
     )
 
@@ -124,8 +120,7 @@ def validate_runtime():
     )
 
     require(
-        set(os.listdir("/sys/class/net"))
-        == {"lo"},
+        set(os.listdir("/sys/class/net")) == {"lo"},
         "NETWORK_ISOLATION_REQUIRED"
     )
 
@@ -138,7 +133,7 @@ def validate_runtime():
 
 
 # ==========================================
-# 4. LOCAL ADMINISTRATIVE HELPERS
+# 4. ADMINISTRATIVE HELPERS
 # ==========================================
 
 def admin_query(query, parameters=None):
@@ -146,22 +141,16 @@ def admin_query(query, parameters=None):
     connection = relock.connect_admin()
 
     try:
-
         with connection.cursor() as cursor:
 
-            cursor.execute(
-                query,
-                parameters
-            )
+            cursor.execute(query, parameters)
 
             if cursor.description is None:
-
                 return None
 
             return cursor.fetchall()
 
     finally:
-
         auth.close_and_verify(connection)
 
 
@@ -174,9 +163,7 @@ def verify_initial_lock():
         "INITIAL_LOCK_NOT_VERIFIED"
     )
 
-    marker(
-        "INITIAL_TEST_ROLE_LOCKED"
-    )
+    marker("INITIAL_TEST_ROLE_LOCKED")
 
 
 # ==========================================
@@ -227,7 +214,6 @@ def write_json(directory, filename, payload):
             )
 
             stream.flush()
-
             os.fsync(stream.fileno())
 
         os.link(
@@ -237,10 +223,7 @@ def write_json(directory, filename, payload):
         )
 
     finally:
-
-        temporary.unlink(
-            missing_ok=True
-        )
+        temporary.unlink(missing_ok=True)
 
 
 def read_json(path):
@@ -270,14 +253,11 @@ def read_json(path):
 
 def wait_json(path, process, timeout):
 
-    deadline = (
-        time.monotonic() + timeout
-    )
+    deadline = time.monotonic() + timeout
 
     while time.monotonic() < deadline:
 
         if path.exists():
-
             return read_json(path)
 
         require(
@@ -320,10 +300,8 @@ def verify_guard_ready(
 
     require(
         ready["status"] == "READY"
-        and ready["guard_id"]
-            == state["guard_id"]
-        and ready["expires_at"]
-            == state["expires_at"],
+        and ready["guard_id"] == state["guard_id"]
+        and ready["expires_at"] == state["expires_at"],
         "GUARD_READINESS_MISMATCH"
     )
 
@@ -336,8 +314,7 @@ def verify_guard_ready(
     )
 
     require(
-        time.monotonic()
-        < state["expires_at"],
+        time.monotonic() < state["expires_at"],
         "AUTHORIZATION_EXPIRED"
     )
 
@@ -351,8 +328,7 @@ def verify_guard_ready(
     pid = ready["pid"]
 
     require(
-        type(pid) is int
-        and pid > 1,
+        type(pid) is int and pid > 1,
         "INVALID_GUARD_PID"
     )
 
@@ -370,7 +346,81 @@ def verify_guard_ready(
 
 
 # ==========================================
-# 7. TEMPORARY LOCAL ROLE UNLOCK
+# 7. SQL EXPIRATION FIX V1.5.1
+# ==========================================
+
+def build_unlock_statement(expiration):
+
+    require(
+        isinstance(expiration, datetime),
+        "INVALID_EXPIRATION_TYPE"
+    )
+
+    require(
+        expiration.tzinfo is not None
+        and expiration.utcoffset() is not None,
+        "INVALID_EXPIRATION_TIMEZONE"
+    )
+
+    expiration_text = expiration.isoformat()
+
+    statement = sql.SQL(
+        """
+        ALTER ROLE doge_probe_login
+            LOGIN
+            CONNECTION LIMIT 2
+            PASSWORD {}
+            VALID UNTIL {}
+        """
+    ).format(
+        sql.Literal(auth.LOCAL_PASSWORD),
+        sql.Literal(expiration_text)
+    )
+
+    rendered = statement.as_string()
+
+    require(
+        "::" not in rendered,
+        "UNEXPECTED_SQL_TYPE_CAST"
+    )
+
+    require(
+        "VALID UNTIL " in rendered,
+        "PASSWORD_EXPIRATION_MISSING"
+    )
+
+    return statement
+
+
+def verify_expiration_sql_offline():
+
+    expiration = datetime.fromisoformat(
+        "2030-01-01T00:00:00+00:00"
+    )
+
+    statement = build_unlock_statement(
+        expiration
+    )
+
+    rendered = statement.as_string()
+
+    require(
+        "VALID UNTIL '2030-01-01T00:00:00+00:00'"
+        in rendered,
+        "EXPIRATION_SQL_FORMAT_INVALID"
+    )
+
+    require(
+        "::timestamptz" not in rendered,
+        "EXPIRATION_SQL_CAST_REGRESSION"
+    )
+
+    marker("SQL_EXPIRATION_FORMAT_VERIFIED")
+    marker("SQL_EXPIRATION_CAST_FIX_SUCCESS")
+
+
+# ==========================================
+# 8. TEMPORARY LOCAL ROLE UNLOCK
 # ==========================================
 
 def unlock_test_role(
@@ -390,14 +440,12 @@ def unlock_test_role(
     state = persistent_guard.snapshot()
 
     require(
-        state["state"]
-        == guard.STATE_ARMED,
+        state["state"] == guard.STATE_ARMED,
         "UNLOCK_REQUIRES_UNUSED_AUTHORIZATION"
     )
 
     remaining = (
-        state["expires_at"]
-        - time.monotonic()
+        state["expires_at"] - time.monotonic()
     )
 
     require(
@@ -416,15 +464,30 @@ def unlock_test_role(
         )
 
         require(
-            relock.active_test_sessions(
-                connection
-            ) == (),
+            relock.active_test_sessions(connection)
+            == (),
             "UNEXPECTED_INITIAL_SESSIONS"
         )
 
         relock.wallet_snapshot(connection)
 
         with connection.cursor() as cursor:
+
+            verify_guard_ready(
+                directory,
+                persistent_guard,
+                guard_process
+            )
+
+            remaining = (
+                state["expires_at"]
+                - time.monotonic()
+            )
+
+            require(
+                remaining >= 20,
+                "INSUFFICIENT_UNLOCK_TIME"
+            )
 
             cursor.execute(
                 """
@@ -437,21 +500,8 @@ def unlock_test_role(
 
             expiration = cursor.fetchone()[0]
 
-            statement = psycopg.sql.SQL(
-                """
-                ALTER ROLE doge_probe_login
-                    LOGIN
-                    CONNECTION LIMIT 2
-                    PASSWORD {}
-                    VALID UNTIL {}
-                """
-            ).format(
-                psycopg.sql.Literal(
-                    auth.LOCAL_PASSWORD
-                ),
-                psycopg.sql.Literal(
-                    expiration
-                )
+            statement = build_unlock_statement(
+                expiration
             )
 
             cursor.execute(statement)
@@ -463,10 +513,11 @@ def unlock_test_role(
                     AND rolconnlimit = 2
                     AND rolvaliduntil >
                         pg_catalog.clock_timestamp()
+                    AND rolvaliduntil = %s
                 FROM pg_catalog.pg_roles
-                WHERE rolname =
-                    'doge_probe_login'
-                """
+                WHERE rolname = 'doge_probe_login'
+                """,
+                (expiration,)
             )
 
             require(
@@ -475,7 +526,6 @@ def unlock_test_role(
             )
 
     finally:
-
         auth.close_and_verify(connection)
 
     verify_guard_ready(
@@ -484,17 +534,13 @@ def unlock_test_role(
         guard_process
     )
 
-    marker(
-        "TEMPORARY_LOCAL_ROLE_UNLOCKED"
-    )
-
-    marker(
-        "DATABASE_PASSWORD_EXPIRATION_SET"
-    )
+    marker("TEMPORARY_LOCAL_ROLE_UNLOCKED")
+    marker("DATABASE_PASSWORD_EXPIRATION_SET")
+    marker("DATABASE_EXPIRATION_SQL_FIX_VERIFIED")
 
 
 # ==========================================
-# 8. VERIFY WORKER TLS SESSION
+# 9. VERIFY WORKER TLS SESSION
 # ==========================================
 
 def verify_worker_connection(connection):
@@ -531,8 +577,7 @@ def verify_worker_connection(connection):
             """
             SELECT ssl, version, cipher
             FROM pg_catalog.pg_stat_ssl
-            WHERE pid =
-                pg_catalog.pg_backend_pid()
+            WHERE pid = pg_catalog.pg_backend_pid()
             """
         )
 
@@ -550,16 +595,14 @@ def verify_worker_connection(connection):
         )
 
         cursor.execute(
-            """
-            SELECT pg_catalog.pg_backend_pid()
-            """
+            "SELECT pg_catalog.pg_backend_pid()"
         )
 
         return cursor.fetchone()[0]
 
 
 # ==========================================
-# 9. VERIFY PROTECTED WALLET ACCESS
+# 10. PROTECTED WALLET ACCESS
 # ==========================================
 
 def verify_wallet_access_denied(connection):
@@ -570,18 +613,14 @@ def verify_wallet_access_denied(connection):
 
         try:
 
-            auth.check_transaction_security(
-                cursor
-            )
+            auth.check_transaction_security(cursor)
 
             auth.check_database_identity(
                 cursor,
                 auth.LOCAL_LOGIN_ROLE
             )
 
-            auth.check_exact_membership(
-                cursor
-            )
+            auth.check_exact_membership(cursor)
 
             for role in (
                 auth.LOCAL_LOGIN_ROLE,
@@ -591,10 +630,7 @@ def verify_wallet_access_denied(connection):
                 if role == auth.LOCAL_WORKER_ROLE:
 
                     cursor.execute(
-                        """
-                        SET LOCAL ROLE
-                            doge_probe_worker
-                        """
+                        "SET LOCAL ROLE doge_probe_worker"
                     )
 
                 auth.check_database_identity(
@@ -618,10 +654,7 @@ def verify_wallet_access_denied(connection):
                 except psycopg.errors.InsufficientPrivilege:
 
                     cursor.execute(
-                        """
-                        ROLLBACK TO SAVEPOINT
-                            wallet_check
-                        """
+                        "ROLLBACK TO SAVEPOINT wallet_check"
                     )
 
                 else:
@@ -631,24 +664,19 @@ def verify_wallet_access_denied(connection):
                     )
 
                 cursor.execute(
-                    """
-                    RELEASE SAVEPOINT wallet_check
-                    """
+                    "RELEASE SAVEPOINT wallet_check"
                 )
 
             cursor.execute("RESET ROLE")
 
         finally:
-
             cursor.execute("ROLLBACK")
 
-    marker(
-        "PROTECTED_WALLET_ACCESS_DENIED"
-    )
+    marker("PROTECTED_WALLET_ACCESS_DENIED")
 
 
 # ==========================================
-# 10. CHILD CONNECTION PROCESS
+# 11. CHILD CONNECTION PROCESS
 # ==========================================
 
 def run_child(directory, mode):
@@ -659,10 +687,8 @@ def run_child(directory, mode):
         directory
     )
 
-    persistent_guard = (
-        guard.PersistentRelockGuard(
-            directory
-        )
+    persistent_guard = guard.PersistentRelockGuard(
+        directory
     )
 
     verify_guard_ready(
@@ -693,9 +719,7 @@ def run_child(directory, mode):
 
         except guard.GuardSafetyError:
 
-            marker(
-                "AUTHORIZATION_REPLAY_DENIED"
-            )
+            marker("AUTHORIZATION_REPLAY_DENIED")
 
         else:
 
@@ -712,8 +736,7 @@ def run_child(directory, mode):
     elif mode == "survivor":
 
         require(
-            state["state"]
-            == guard.STATE_CONSUMED,
+            state["state"] == guard.STATE_CONSUMED,
             "SURVIVOR_REQUIRES_CONSUMED_STATE"
         )
 
@@ -760,15 +783,11 @@ def run_child(directory, mode):
             **parameters
         )
 
-        backend_pid = (
-            verify_worker_connection(
-                connection
-            )
-        )
-
-        verify_wallet_access_denied(
+        backend_pid = verify_worker_connection(
             connection
         )
+
+        verify_wallet_access_denied(connection)
 
         write_json(
             directory,
@@ -778,19 +797,15 @@ def run_child(directory, mode):
                 "mode": mode,
                 "pid": os.getpid(),
                 "backend_pid": backend_pid,
-                "guard_id":
-                    authorization.guard_id,
+                "guard_id": authorization.guard_id,
                 "tls_verified": True
             }
         )
 
-        marker(
-            "TLS_CHILD_CONNECTED: " + mode
-        )
+        marker("TLS_CHILD_CONNECTED: " + mode)
 
         deadline = (
-            time.monotonic()
-            + RELOCK_TIMEOUT
+            time.monotonic() + RELOCK_TIMEOUT
         )
 
         while time.monotonic() < deadline:
@@ -813,7 +828,7 @@ def run_child(directory, mode):
                     require(
                         error.sqlstate == "57P01"
                         or "administrator command"
-                            in str(error).lower(),
+                        in str(error).lower(),
                         "UNEXPECTED_SURVIVOR_DISCONNECT"
                     )
 
@@ -837,9 +852,7 @@ def run_child(directory, mode):
 
         if connection is not None:
 
-            auth.close_and_verify(
-                connection
-            )
+            auth.close_and_verify(connection)
 
             marker(
                 "CHILD_NORMAL_CLEANUP: " + mode
@@ -847,14 +860,12 @@ def run_child(directory, mode):
 
 
 # ==========================================
-# 11. START INDEPENDENT PROCESSES
+# 12. INDEPENDENT PROCESSES
 # ==========================================
 
 def start_process(script, arguments, logfile):
 
-    with logfile.open(
-        "wb"
-    ) as stream:
+    with logfile.open("wb") as stream:
 
         return subprocess.Popen(
             [
@@ -876,11 +887,9 @@ def start_process(script, arguments, logfile):
 def stop_process(process):
 
     if process is None:
-
         return
 
     if process.poll() is not None:
-
         return
 
     process.terminate()
@@ -892,14 +901,12 @@ def stop_process(process):
     except subprocess.TimeoutExpired:
 
         process.kill()
-
         process.wait(timeout=5)
 
 
 def read_log(path):
 
     if not path.is_file():
-
         return ""
 
     return path.read_text(
@@ -909,7 +916,7 @@ def read_log(path):
 
 
 # ==========================================
-# 12. SERVER SESSION EVIDENCE
+# 13. SERVER SESSION EVIDENCE
 # ==========================================
 
 def verify_two_sessions(
@@ -958,9 +965,7 @@ def verify_two_sessions(
         "SERVER_TLS_EVIDENCE_MISSING"
     )
 
-    marker(
-        "TWO_REAL_TLS_SESSIONS_VERIFIED"
-    )
+    marker("TWO_REAL_TLS_SESSIONS_VERIFIED")
 
 
 def verify_survivor_active(backend_pid):
@@ -983,13 +988,11 @@ def verify_survivor_active(backend_pid):
         "SURVIVOR_SESSION_NOT_ACTIVE"
     )
 
-    marker(
-        "ACTIVE_TLS_SESSION_SURVIVED_CRASH"
-    )
+    marker("ACTIVE_TLS_SESSION_SURVIVED_CRASH")
 
 
 # ==========================================
-# 13. VERIFY GUARD RESULT
+# 14. VERIFY GUARD RESULT
 # ==========================================
 
 def verify_relock_result(
@@ -1005,10 +1008,8 @@ def verify_relock_result(
     )
 
     require(
-        result["guard_id"]
-        == authorization.guard_id
-        and result["guard_pid"]
-        == guard_process.pid,
+        result["guard_id"] == authorization.guard_id
+        and result["guard_pid"] == guard_process.pid,
         "GUARD_RESULT_IDENTITY_MISMATCH"
     )
 
@@ -1037,8 +1038,7 @@ def verify_relock_result(
     )
 
     require(
-        0 <= delay
-        <= MAX_RELOCK_DELAY_SECONDS,
+        0 <= delay <= MAX_RELOCK_DELAY_SECONDS,
         "RELOCK_DELAY_OUTSIDE_LIMIT"
     )
 
@@ -1046,13 +1046,11 @@ def verify_relock_result(
         f"RELOCK_DELAY_SECONDS: {delay:.6f}"
     )
 
-    marker(
-        "DEADLINE_RELOCK_VERIFIED"
-    )
+    marker("DEADLINE_RELOCK_VERIFIED")
 
 
 # ==========================================
-# 14. VERIFY PERSISTENT REPLAY REJECTION
+# 15. PERSISTENT REPLAY REJECTION
 # ==========================================
 
 def verify_replay_denied(
@@ -1071,9 +1069,7 @@ def verify_replay_denied(
         guard.GuardSafetyError
     ):
 
-        marker(
-            "POST_RELOCK_REPLAY_DENIED"
-        )
+        marker("POST_RELOCK_REPLAY_DENIED")
 
     else:
 
@@ -1090,9 +1086,7 @@ def verify_replay_denied(
 
     except guard.GuardSafetyError:
 
-        marker(
-            "POST_RELOCK_REARM_DENIED"
-        )
+        marker("POST_RELOCK_REARM_DENIED")
 
     else:
 
@@ -1102,7 +1096,7 @@ def verify_replay_denied(
 
 
 # ==========================================
-# 15. INDEPENDENT FINAL DATABASE AUDIT
+# 16. FINAL DATABASE AUDIT
 # ==========================================
 
 def final_database_audit():
@@ -1118,9 +1112,8 @@ def final_database_audit():
         )
 
         require(
-            relock.active_test_sessions(
-                connection
-            ) == (),
+            relock.active_test_sessions(connection)
+            == (),
             "FINAL_SESSIONS_REMAIN"
         )
 
@@ -1136,33 +1129,25 @@ def final_database_audit():
         "FINAL_AUTHENTICATION_ACCEPTED"
     )
 
-    marker(
-        "FINAL_DATABASE_LOCK_VERIFIED"
-    )
-
-    marker(
-        "FINAL_LOCAL_WALLET_UNCHANGED"
-    )
-
-    marker(
-        "FINAL_PROBE_SESSIONS: ZERO"
-    )
+    marker("FINAL_DATABASE_LOCK_VERIFIED")
+    marker("FINAL_LOCAL_WALLET_UNCHANGED")
+    marker("FINAL_PROBE_SESSIONS: ZERO")
 
 
 # ==========================================
-# 16. REAL CRASH INTEGRATION TEST
+# 17. REAL CRASH INTEGRATION
 # ==========================================
 
 def run_integration():
 
     validate_runtime()
 
+    verify_expiration_sql_offline()
+
     os.umask(0o077)
 
     guard_process = None
-
     worker_process = None
-
     survivor_process = None
 
     successful = False
@@ -1177,9 +1162,7 @@ def run_integration():
         ).resolve()
 
         guard_log = directory / "guard.log"
-
         worker_log = directory / "worker.log"
-
         survivor_log = directory / "survivor.log"
 
         try:
@@ -1192,11 +1175,9 @@ def run_integration():
                 )
             )
 
-            authorization = (
-                persistent_guard.arm(
-                    auth.LOCAL_APPROVAL_CODE,
-                    duration=AUTHORIZATION_SECONDS
-                )
+            authorization = persistent_guard.arm(
+                auth.LOCAL_APPROVAL_CODE,
+                duration=AUTHORIZATION_SECONDS
             )
 
             marker(
@@ -1252,8 +1233,7 @@ def run_integration():
             )
 
             require(
-                worker["pid"]
-                == worker_process.pid
+                worker["pid"] == worker_process.pid
                 and worker["tls_verified"] is True
                 and worker["guard_id"]
                 == authorization.guard_id,
@@ -1283,8 +1263,7 @@ def run_integration():
             )
 
             require(
-                survivor["pid"]
-                == survivor_process.pid
+                survivor["pid"] == survivor_process.pid
                 and survivor["tls_verified"] is True
                 and survivor["guard_id"]
                 == authorization.guard_id,
@@ -1307,7 +1286,7 @@ def run_integration():
                 "GUARD_EXITED_BEFORE_CRASH"
             )
 
-            # Kill the actual psycopg Python process.
+            # Kill the actual psycopg process.
 
             worker_process.kill()
 
@@ -1347,8 +1326,8 @@ def run_integration():
                 survivor["backend_pid"]
             )
 
-            # Do not request normal relock.
-            # Let the independent deadline trigger it.
+            # The independent deadline must
+            # trigger the relock.
 
             require(
                 guard_process.wait(
@@ -1405,18 +1384,27 @@ def run_integration():
 
         finally:
 
-            # Always clean up child processes.
-            # On failure, attempt an isolated
-            # emergency relock without reporting
-            # integration success.
+            cleanup_failed = False
 
-            stop_process(worker_process)
+            for process in (
+                worker_process,
+                survivor_process,
+                guard_process
+            ):
 
-            stop_process(survivor_process)
+                try:
 
-            stop_process(guard_process)
+                    stop_process(process)
 
-            if not successful:
+                except Exception:
+
+                    cleanup_failed = True
+
+                    marker(
+                        "CHILD_PROCESS_CLEANUP_FAILED"
+                    )
+
+            if not successful or cleanup_failed:
 
                 marker(
                     "EMERGENCY_CLEANUP_REQUIRED"
@@ -1458,6 +1446,11 @@ def run_integration():
                     flush=True
                 )
 
+            require(
+                cleanup_failed is False,
+                "PROCESS_CLEANUP_UNCONFIRMED"
+            )
+
     require(
         successful is True,
         "INTEGRATION_TEST_NOT_SUCCESSFUL"
@@ -1470,59 +1463,38 @@ def run_integration():
 
     relock.verify_production_gates()
 
-    marker(
-        "LOCAL_TEMPORARY_STATE_REMOVED"
-    )
+    marker("LOCAL_TEMPORARY_STATE_REMOVED")
+    marker("REAL_PSYCOPG_TLS_CRASH_VERIFIED")
+    marker("INDEPENDENT_DATABASE_RELOCK_VERIFIED")
 
-    marker(
-        "REAL_PSYCOPG_TLS_CRASH_VERIFIED"
-    )
+    marker("PRODUCTION_DATABASE_CONNECTIONS: ZERO")
+    marker("PRODUCTION_FINANCIAL_WRITES: ZERO")
+    marker("REAL_MARKET_REQUESTS: ZERO")
 
-    marker(
-        "INDEPENDENT_DATABASE_RELOCK_VERIFIED"
-    )
+    marker("TRADING_ENGINE_NOT_STARTED")
+    marker("KEEP_ALL_CONNECTIONS_LOCKED")
 
-    marker(
-        "PRODUCTION_DATABASE_CONNECTIONS: ZERO"
-    )
+    marker("RELOCK_TLS_V151_INTEGRATION_SUCCESS")
 
-    marker(
-        "PRODUCTION_FINANCIAL_WRITES: ZERO"
-    )
+    # Preserve the original workflow marker.
 
-    marker(
-        "REAL_MARKET_REQUESTS: ZERO"
-    )
-
-    marker(
-        "TRADING_ENGINE_NOT_STARTED"
-    )
-
-    marker(
-        "KEEP_ALL_CONNECTIONS_LOCKED"
-    )
-
-    marker(
-        "RELOCK_TLS_V15_INTEGRATION_SUCCESS"
-    )
+    marker("RELOCK_TLS_V15_INTEGRATION_SUCCESS")
 
     return 0
 
 
 # ==========================================
-# 17. OFFLINE PREFLIGHT
+# 18. OFFLINE PREFLIGHT
 # ==========================================
 
 def run_preflight():
 
     auth.validate_configuration()
-
     auth.validate_environment()
 
     guard.validate_guard_configuration()
 
     relock.verify_production_gates()
-
     runner.validate_configuration()
 
     require(
@@ -1539,39 +1511,26 @@ def run_preflight():
         "UNSAFE_PREFLIGHT_CONFIGURATION"
     )
 
+    verify_expiration_sql_offline()
+
     marker(
         "RELOCK_TLS_TEST_VERSION: " + VERSION
     )
 
-    marker(
-        "PSYCOPG_CRASH_TEST_PREPARED"
-    )
+    marker("PSYCOPG_CRASH_TEST_PREPARED")
+    marker("SURVIVOR_SESSION_TEST_PREPARED")
+    marker("INDEPENDENT_DEADLINE_TEST_PREPARED")
 
-    marker(
-        "SURVIVOR_SESSION_TEST_PREPARED"
-    )
+    marker("DATABASE_CONNECTIONS: ZERO")
+    marker("KEEP_ALL_CONNECTIONS_LOCKED")
 
-    marker(
-        "INDEPENDENT_DEADLINE_TEST_PREPARED"
-    )
-
-    marker(
-        "DATABASE_CONNECTIONS: ZERO"
-    )
-
-    marker(
-        "KEEP_ALL_CONNECTIONS_LOCKED"
-    )
-
-    marker(
-        "RELOCK_TLS_V15_PREFLIGHT_SUCCESS"
-    )
+    marker("RELOCK_TLS_V15_PREFLIGHT_SUCCESS")
 
     return 0
 
 
 # ==========================================
-# 18. EXPLICIT ENTRY POINT
+# 19. EXPLICIT ENTRY POINT
 # ==========================================
 
 def main():
@@ -1644,14 +1603,9 @@ def main():
 
     except Exception as error:
 
-        marker(
-            "RELOCK_TLS_V15_TEST_FAILED: "
-            + type(error).__name__
-        )
+        report_error(error)
 
-        marker(
-            "KEEP_ALL_CONNECTIONS_LOCKED"
-        )
+        marker("KEEP_ALL_CONNECTIONS_LOCKED")
 
         return 1
 
