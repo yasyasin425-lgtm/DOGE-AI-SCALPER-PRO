@@ -1,7 +1,7 @@
 # File: .github/workflows/test-probe-auth-v15.yml
-# Commit: Fix isolated authentication workflow V1.5.1
+# Commit: Fix psycopg binary runtime V1.5.2
 # DOGE AI SCALPER PRO
-# Step 230.7.3.7.14.6.4.5.1
+# Step 230.7.3.7.14.6.4.5.2
 
 name: Test Authentication Security V1.5
 
@@ -51,7 +51,6 @@ jobs:
   offline-security-tests:
 
     needs: validate-request
-
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -80,7 +79,7 @@ jobs:
           persist-credentials: false
 
       # ====================================
-      # 2. VERIFY ENVIRONMENT
+      # 2. ENVIRONMENT SAFETY
       # ====================================
 
       - name: Verify production secrets are absent
@@ -105,7 +104,7 @@ jobs:
           echo "PRODUCTION_CREDENTIALS_NOT_INJECTED"
 
       # ====================================
-      # 3. VERIFY SOURCE INTEGRITY
+      # 3. SOURCE INTEGRITY
       # ====================================
 
       - name: Verify original V1.4 and dependency lock
@@ -123,7 +122,7 @@ jobs:
           echo "ORIGINAL_DEPENDENCY_LOCK_VERIFIED"
 
       # ====================================
-      # 4. PREPARE ISOLATED FILES
+      # 4. MINIMAL TEST DIRECTORY
       # ====================================
 
       - name: Prepare minimal test directory
@@ -152,7 +151,6 @@ jobs:
             test ! -L "$file"
 
             cp "$file" "$WORK/source/$file"
-
             chmod 644 "$WORK/source/$file"
           done
 
@@ -160,7 +158,7 @@ jobs:
           echo "PRODUCTION_ENGINE_FILES_EXCLUDED"
 
       # ====================================
-      # 5. PREPARE PINNED PYTHON IMAGE
+      # 5. PINNED PYTHON IMAGE
       # ====================================
 
       - name: Prepare pinned Python runtime
@@ -185,7 +183,7 @@ jobs:
           echo "PYTHON_RUNTIME_IMAGE_READY"
 
       # ====================================
-      # 6. DOWNLOAD WITH CORRECT USER
+      # 6. VERIFIED DEPENDENCIES
       # ====================================
 
       - name: Download hash-verified dependencies
@@ -206,7 +204,7 @@ jobs:
             --read-only \
             --cap-drop ALL \
             --security-opt no-new-privileges \
-            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m \
             -e HOME=/tmp \
             -v "$WORK/source:/source:ro" \
             -v "$WORK/wheels:/wheels:rw" \
@@ -240,7 +238,7 @@ jobs:
           echo "HASH_VERIFIED_WHEELS: 3/3"
 
       # ====================================
-      # 7. NETWORK ISOLATED TESTS
+      # 7. ISOLATED SECURITY TESTS
       # ====================================
 
       - name: Run sixty isolated security tests
@@ -263,22 +261,50 @@ jobs:
             --memory 768m \
             --cpus 2 \
             --user 65534:65534 \
-            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=128m \
+            --tmpfs /runtime:rw,nosuid,nodev,exec,mode=1777,size=256m \
             -e HOME=/tmp \
             -v "$WORK/source:/source:ro" \
             -v "$WORK/wheels:/wheels:ro" \
             -w /source \
             "$DOGE_TEST_IMAGE" \
             /bin/sh -ec '
-              test -r /source/requirements-probe-auth.txt
+              test "$(id -u)" -ne 0
 
+              test -r /source/requirements-probe-auth.txt
               test -r /source/run_probe_auth_v15.py
 
               test -w /tmp
+              test -w /runtime
 
-              python -I -m venv /tmp/doge-venv
+              umask 077
 
-              PYTHON=/tmp/doge-venv/bin/python
+              echo "NON_ROOT_RUNTIME_VERIFIED"
+
+              python -I -c "
+          from pathlib import Path
+
+          mounts = {}
+
+          for line in Path(\"/proc/mounts\").read_text().splitlines():
+              fields = line.split()
+              mounts[fields[1]] = set(fields[3].split(\",\"))
+
+          assert \"/runtime\" in mounts
+          assert \"noexec\" not in mounts[\"/runtime\"]
+          assert \"nosuid\" in mounts[\"/runtime\"]
+          assert \"nodev\" in mounts[\"/runtime\"]
+
+          assert \"/tmp\" in mounts
+          assert \"noexec\" in mounts[\"/tmp\"]
+
+          print(\"EXECUTABLE_RUNTIME_MOUNT_VERIFIED\")
+          print(\"TEMPORARY_DIRECTORY_NOEXEC_VERIFIED\")
+          "
+
+              python -I -m venv /runtime/doge-venv
+
+              PYTHON=/runtime/doge-venv/bin/python
 
               printf "%s\n" \
                 "psycopg==3.2.9 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000" \
@@ -336,6 +362,7 @@ jobs:
 
           print(\"PINNED_DEPENDENCIES_VERIFIED: 3/3\")
           print(\"BINARY_DRIVER_VERIFIED\")
+          print(\"PSYCOPG_BINARY_RUNTIME_FIX_SUCCESS\")
           "
 
               "$PYTHON" -I -c "
@@ -371,9 +398,16 @@ jobs:
 
           test "$READ_ONLY" = "true"
 
+          CONTAINER_USER="$(docker inspect \
+            "$CONTAINER" \
+            --format '{{.Config.User}}')"
+
+          test "$CONTAINER_USER" = "65534:65534"
+
           echo "CONTAINER_NETWORK_DISABLED"
           echo "CONTAINER_PRIVILEGES_RESTRICTED"
           echo "CONTAINER_ROOT_FILESYSTEM_READ_ONLY"
+          echo "CONTAINER_NON_ROOT_USER_VERIFIED"
 
           docker start -a "$CONTAINER" \
             2>&1 | tee "$WORK/test-results.log"
@@ -384,25 +418,18 @@ jobs:
 
           test "$EXIT_CODE" -eq 0
 
-          grep -Fxq \
+          for marker in \
+            "EXECUTABLE_RUNTIME_MOUNT_VERIFIED" \
+            "TEMPORARY_DIRECTORY_NOEXEC_VERIFIED" \
+            "PSYCOPG_BINARY_RUNTIME_FIX_SUCCESS" \
             "V14_REGRESSION_TESTS_PASSED: 40/40" \
-            "$WORK/test-results.log"
-
-          grep -Fxq \
             "V15_PREPARATION_TESTS_PASSED: 20/20" \
-            "$WORK/test-results.log"
-
-          grep -Fxq \
             "COMBINED_AUTH_TESTS_PASSED: 60/60" \
-            "$WORK/test-results.log"
-
-          grep -Fxq \
             "AUTH_SECURITY_V15_COMBINED_SUCCESS" \
-            "$WORK/test-results.log"
-
-          grep -Fxq \
-            "KEEP_ALL_CONNECTIONS_LOCKED" \
-            "$WORK/test-results.log"
+            "KEEP_ALL_CONNECTIONS_LOCKED"
+          do
+            grep -Fxq "$marker" "$WORK/test-results.log"
+          done
 
           echo "ISOLATED_SECURITY_TESTS_SUCCESS"
 
@@ -448,7 +475,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "WORKFLOW_VERSION: 1.5.1"
+          echo "WORKFLOW_VERSION: 1.5.2"
           echo "AUTH_SECURITY_VERSION: 1.5"
 
           echo "V14_REGRESSION_TESTS: 40/40"
