@@ -1,0 +1,439 @@
+# File: .github/workflows/test-probe-auth-v15.yml
+# Commit: Add protected offline authentication workflow V1.5
+# DOGE AI SCALPER PRO
+# Step 230.7.3.7.14.6.4.5
+
+name: Test Authentication Security V1.5
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: "Offline V1.5 approval code"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-probe-db-auth-test
+  cancel-in-progress: false
+
+jobs:
+
+  validate-request:
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+
+    env:
+      REQUEST_APPROVAL: ${{ inputs.approval }}
+      REQUEST_EVENT: ${{ github.event_name }}
+      REQUEST_REF: ${{ github.ref }}
+
+    steps:
+
+      - name: Validate manual approval
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$REQUEST_EVENT" = "workflow_dispatch"
+
+          test "$REQUEST_REF" = "refs/heads/main"
+
+          test "$REQUEST_APPROVAL" = "ALLOW_OFFLINE_V15"
+
+          echo "MANUAL_APPROVAL_VERIFIED"
+          echo "MAIN_BRANCH_VERIFIED"
+          echo "OFFLINE_MODE_ONLY"
+          echo "PRODUCTION_AUTHENTICATION_LOCKED"
+
+  offline-security-tests:
+
+    needs: validate-request
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    env:
+      SUPABASE_URL: ""
+      SUPABASE_SERVICE_ROLE_KEY: ""
+      SUPABASE_URL_V2: ""
+      SUPABASE_SERVICE_ROLE_KEY_V2: ""
+      DOGE_PROBE_DB_PASSWORD: ""
+      DOGE_DB_TEST_APPROVAL: ""
+      DOGE_PAPER_ACTIVATION: ""
+      DOGE_MARKET_START: ""
+      DATABASE_URL: ""
+
+    steps:
+
+      # ====================================
+      # 1. CHECKOUT
+      # ====================================
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      # ====================================
+      # 2. VERIFY ENVIRONMENT
+      # ====================================
+
+      - name: Verify production secrets are absent
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for name in \
+            SUPABASE_URL \
+            SUPABASE_SERVICE_ROLE_KEY \
+            SUPABASE_URL_V2 \
+            SUPABASE_SERVICE_ROLE_KEY_V2 \
+            DOGE_PROBE_DB_PASSWORD \
+            DOGE_DB_TEST_APPROVAL \
+            DOGE_PAPER_ACTIVATION \
+            DOGE_MARKET_START \
+            DATABASE_URL
+          do
+            test -z "${!name:-}"
+          done
+
+          echo "PRODUCTION_CREDENTIALS_NOT_INJECTED"
+
+      # ====================================
+      # 3. VERIFY SOURCE INTEGRITY
+      # ====================================
+
+      - name: Verify original V1.4 and dependency lock
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$(git hash-object test_probe_db_connection.py)" = \
+            "28cf4d25bd45bc0fd9d7d7c057355d935c4b4b9e"
+
+          test "$(git hash-object requirements-probe-auth.txt)" = \
+            "2b54ee3a6912b98121e0ba0cbb791ce54b6a8541"
+
+          echo "ORIGINAL_V14_SOURCE_VERIFIED"
+          echo "ORIGINAL_DEPENDENCY_LOCK_VERIFIED"
+
+      # ====================================
+      # 4. PREPARE ISOLATED FILES
+      # ====================================
+
+      - name: Prepare minimal test directory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-auth-v15"
+
+          mkdir -p "$WORK/source"
+          mkdir -p "$WORK/wheels"
+
+          chmod 700 "$WORK"
+
+          for file in \
+            test_probe_db_connection.py \
+            probe_auth_local.py \
+            probe_relock_guard.py \
+            test_probe_auth_v15.py \
+            run_probe_auth_v15.py \
+            requirements-probe-auth.txt
+          do
+            test -f "$file"
+            test ! -L "$file"
+
+            cp "$file" "$WORK/source/$file"
+          done
+
+          echo "MINIMAL_TEST_SOURCE_PREPARED"
+          echo "PRODUCTION_ENGINE_FILES_EXCLUDED"
+
+      # ====================================
+      # 5. PREPARE PYTHON CONTAINER
+      # ====================================
+
+      - name: Prepare Python runtime image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker pull \
+            --platform linux/amd64 \
+            python:3.11-slim-bookworm
+
+          IMAGE_ID="$(docker image inspect \
+            python:3.11-slim-bookworm \
+            --format '{{.Id}}')"
+
+          test -n "$IMAGE_ID"
+
+          echo "DOGE_TEST_IMAGE=$IMAGE_ID" \
+            >> "$GITHUB_ENV"
+
+          echo "PYTHON_RUNTIME_IMAGE_READY"
+
+      # ====================================
+      # 6. DOWNLOAD VERIFIED WHEELS
+      # ====================================
+
+      - name: Download hash-verified dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-auth-v15"
+
+          docker run --rm \
+            --platform linux/amd64 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -v "$WORK/source:/source:ro" \
+            -v "$WORK/wheels:/wheels:rw" \
+            "$DOGE_TEST_IMAGE" \
+            python -I -m pip --isolated download \
+              --disable-pip-version-check \
+              --no-cache-dir \
+              --require-hashes \
+              --only-binary=:all: \
+              --index-url https://pypi.org/simple \
+              --dest /wheels \
+              -r /source/requirements-probe-auth.txt
+
+          COUNT="$(find "$WORK/wheels" \
+            -maxdepth 1 \
+            -type f \
+            -name '*.whl' | wc -l)"
+
+          test "$COUNT" -eq 3
+
+          echo "HASH_VERIFIED_WHEELS: 3/3"
+
+      # ====================================
+      # 7. RUN NETWORK ISOLATED TESTS
+      # ====================================
+
+      - name: Run sixty isolated security tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-auth-v15"
+
+          CONTAINER="doge-auth-v15-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          docker create \
+            --name "$CONTAINER" \
+            --platform linux/amd64 \
+            --network none \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --pids-limit 128 \
+            --memory 768m \
+            --cpus 2 \
+            --user 65534:65534 \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+            -v "$WORK/source:/source:ro" \
+            -v "$WORK/wheels:/wheels:ro" \
+            -w /source \
+            "$DOGE_TEST_IMAGE" \
+            /bin/sh -ec '
+              python -I -m venv /tmp/doge-venv
+
+              PYTHON=/tmp/doge-venv/bin/python
+
+              printf "%s\n" \
+                "psycopg==3.2.9 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000" \
+                > /tmp/invalid-hash.txt
+
+              if "$PYTHON" -I -m pip \
+                --isolated download \
+                --disable-pip-version-check \
+                --no-cache-dir \
+                --no-index \
+                --no-deps \
+                --require-hashes \
+                --only-binary=:all: \
+                --find-links /wheels \
+                --dest /tmp/rejected-wheels \
+                -r /tmp/invalid-hash.txt \
+                > /tmp/hash-rejection.log 2>&1
+              then
+                echo "INVALID_HASH_ACCEPTED"
+                exit 1
+              fi
+
+              grep -qi "DO NOT MATCH THE HASHES" \
+                /tmp/hash-rejection.log
+
+              echo "NEGATIVE_HASH_TEST_SUCCESS"
+
+              "$PYTHON" -I -m pip \
+                --isolated install \
+                --disable-pip-version-check \
+                --no-cache-dir \
+                --no-index \
+                --require-hashes \
+                --only-binary=:all: \
+                --find-links /wheels \
+                -r /source/requirements-probe-auth.txt
+
+              "$PYTHON" -I -m pip --isolated check
+
+              "$PYTHON" -I -c "
+          import sys
+          import platform
+          import psycopg
+          from importlib.metadata import version
+
+          assert sys.version_info[:2] == (3, 11)
+          assert platform.system() == \"Linux\"
+          assert platform.machine() == \"x86_64\"
+
+          assert version(\"psycopg\") == \"3.2.9\"
+          assert version(\"psycopg-binary\") == \"3.2.9\"
+          assert version(\"typing-extensions\") == \"4.16.0\"
+
+          assert psycopg.pq.__impl__ == \"binary\"
+
+          print(\"PINNED_DEPENDENCIES_VERIFIED: 3/3\")
+          print(\"BINARY_DRIVER_VERIFIED\")
+          "
+
+              "$PYTHON" -I -c "
+          import ast
+          from pathlib import Path
+
+          for path in Path(\"/source\").glob(\"*.py\"):
+              ast.parse(path.read_bytes(), filename=path.name)
+
+          print(\"PYTHON_SYNTAX_VERIFIED\")
+          "
+
+              "$PYTHON" -E -s \
+                /source/run_probe_auth_v15.py \
+                --offline
+            '
+
+          NETWORK="$(docker inspect \
+            "$CONTAINER" \
+            --format '{{.HostConfig.NetworkMode}}')"
+
+          test "$NETWORK" = "none"
+
+          PRIVILEGED="$(docker inspect \
+            "$CONTAINER" \
+            --format '{{.HostConfig.Privileged}}')"
+
+          test "$PRIVILEGED" = "false"
+
+          READ_ONLY="$(docker inspect \
+            "$CONTAINER" \
+            --format '{{.HostConfig.ReadonlyRootfs}}')"
+
+          test "$READ_ONLY" = "true"
+
+          echo "CONTAINER_NETWORK_DISABLED"
+          echo "CONTAINER_PRIVILEGES_RESTRICTED"
+          echo "CONTAINER_ROOT_FILESYSTEM_READ_ONLY"
+
+          docker start -a "$CONTAINER" \
+            2>&1 | tee "$WORK/test-results.log"
+
+          EXIT_CODE="$(docker inspect \
+            "$CONTAINER" \
+            --format '{{.State.ExitCode}}')"
+
+          test "$EXIT_CODE" -eq 0
+
+          grep -Fxq \
+            "V14_REGRESSION_TESTS_PASSED: 40/40" \
+            "$WORK/test-results.log"
+
+          grep -Fxq \
+            "V15_PREPARATION_TESTS_PASSED: 20/20" \
+            "$WORK/test-results.log"
+
+          grep -Fxq \
+            "COMBINED_AUTH_TESTS_PASSED: 60/60" \
+            "$WORK/test-results.log"
+
+          grep -Fxq \
+            "AUTH_SECURITY_V15_COMBINED_SUCCESS" \
+            "$WORK/test-results.log"
+
+          grep -Fxq \
+            "KEEP_ALL_CONNECTIONS_LOCKED" \
+            "$WORK/test-results.log"
+
+          echo "ISOLATED_SECURITY_TESTS_SUCCESS"
+
+      # ====================================
+      # 8. CLEANUP
+      # ====================================
+
+      - name: Remove isolated test resources
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CONTAINER="doge-auth-v15-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          if docker container inspect \
+            "$CONTAINER" >/dev/null 2>&1
+          then
+            docker rm -f -v "$CONTAINER"
+          fi
+
+          if docker container inspect \
+            "$CONTAINER" >/dev/null 2>&1
+          then
+            echo "CONTAINER_CLEANUP_FAILED"
+            exit 1
+          fi
+
+          rm -rf "$RUNNER_TEMP/doge-auth-v15"
+
+          test ! -e "$RUNNER_TEMP/doge-auth-v15"
+
+          echo "LOCAL_CONTAINER_CLEANUP_SUCCESS"
+          echo "LOCAL_TEMPORARY_FILES_REMOVED"
+
+      # ====================================
+      # 9. FINAL SECURITY REPORT
+      # ====================================
+
+      - name: Final security verification
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "AUTH_SECURITY_VERSION: 1.5"
+          echo "V14_REGRESSION_TESTS: 40/40"
+          echo "V15_PREPARATION_TESTS: 20/20"
+          echo "TOTAL_OFFLINE_TESTS: 60/60"
+
+          echo "ORIGINAL_V14_TESTS_PRESERVED"
+          echo "PRODUCTION_DATABASE_CONNECTIONS: ZERO"
+          echo "PRODUCTION_CREDENTIALS_NOT_USED"
+          echo "REAL_MARKET_REQUESTS: ZERO"
+          echo "PRODUCTION_FINANCIAL_WRITES: ZERO"
+
+          echo "PRODUCTION_AUTHENTICATION_HARD_LOCKED"
+          echo "LOCAL_AUTHENTICATION_HARD_LOCKED"
+          echo "REAL_TLS_TEST_PENDING"
+          echo "DATABASE_RELOCK_PENDING_INTEGRATION"
+
+          echo "TRADING_ENGINE_NOT_STARTED"
+          echo "KEEP_ALL_CONNECTIONS_LOCKED"
+
+          echo "AUTH_V15_OFFLINE_WORKFLOW_SUCCESS"
