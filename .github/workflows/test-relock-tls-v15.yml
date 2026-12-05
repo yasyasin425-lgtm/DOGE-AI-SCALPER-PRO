@@ -1,9 +1,10 @@
-# File: .github/workflows/test-relock-tls-v15.yml
-# Commit: Add isolated TLS relock integration workflow V1.5
-# DOGE AI SCALPER PRO
-# Step 230.7.3.7.14.6.7.5
 
-name: Test Independent TLS Relock V1.5
+# File: .github/workflows/test-relock-tls-v15.yml
+# Commit: Fix TLS relock workflow fingerprints V1.5.1
+# DOGE AI SCALPER PRO
+# Step 230.7.3.7.14.6.7.6.2
+
+name: Test Independent TLS Relock V1.5.1
 
 on:
   workflow_dispatch:
@@ -89,7 +90,7 @@ jobs:
           persist-credentials: false
 
       # ====================================
-      # 3. SOURCE INTEGRITY
+      # 3. SOURCE INTEGRITY V1.5.1
       # ====================================
 
       - name: Verify twelve source fingerprints
@@ -149,12 +150,22 @@ jobs:
 
           verify_file \
             test_relock_tls_v15.py \
-            a01896da6771c8979daa7a0b61d4c5ec1ac9fbc9
+            810fd58c6a7d89ecdfcd5fa74b049124d815ba6c
+
+          grep -Fxq \
+            'VERSION = "1.5.1"' \
+            test_relock_tls_v15.py
+
+          grep -Fq \
+            'expiration.isoformat()' \
+            test_relock_tls_v15.py
 
           bash -n generate_tls_certificates_v15.sh
           bash -n prepare_tls_postgres_v15.sh
 
           echo "SOURCE_FINGERPRINTS_VERIFIED: 12/12"
+          echo "RELOCK_V151_SOURCE_FINGERPRINT_VERIFIED"
+          echo "SQL_EXPIRATION_FIX_SOURCE_VERIFIED"
 
       # ====================================
       # 4. MINIMAL SOURCE
@@ -769,7 +780,7 @@ jobs:
           echo "CONTAINER_ISOLATION_VERIFIED"
 
       # ====================================
-      # 12. EXECUTE ALL TESTS
+      # 12. EXECUTE ALL TESTS V1.5.1
       # ====================================
 
       - name: Run regression TLS and crash relock tests
@@ -793,6 +804,9 @@ jobs:
             "LOCAL_RELOCK_V15_PREFLIGHT_SUCCESS" \
             "INDEPENDENT_GUARD_PREFLIGHT_SUCCESS" \
             "RELOCK_TLS_V15_PREFLIGHT_SUCCESS" \
+            "RELOCK_TLS_TEST_VERSION: 1.5.1" \
+            "SQL_EXPIRATION_FORMAT_VERIFIED" \
+            "SQL_EXPIRATION_CAST_FIX_SUCCESS" \
             "COMBINED_AUTH_TESTS_PASSED: 60/60" \
             "AUTH_SECURITY_V15_COMBINED_SUCCESS" \
             "TLS_TEST_VERSION: 1.5.1" \
@@ -818,6 +832,7 @@ jobs:
             "INDEPENDENT_GUARD_READY_VERIFIED" \
             "TEMPORARY_LOCAL_ROLE_UNLOCKED" \
             "DATABASE_PASSWORD_EXPIRATION_SET" \
+            "DATABASE_EXPIRATION_SQL_FIX_VERIFIED" \
             "AUTHORIZATION_REPLAY_DENIED" \
             "PROTECTED_WALLET_ACCESS_DENIED" \
             "TWO_REAL_TLS_SESSIONS_VERIFIED" \
@@ -842,17 +857,31 @@ jobs:
             "REAL_MARKET_REQUESTS: ZERO" \
             "TRADING_ENGINE_NOT_STARTED" \
             "KEEP_ALL_CONNECTIONS_LOCKED" \
+            "RELOCK_TLS_V151_INTEGRATION_SUCCESS" \
             "RELOCK_TLS_V15_INTEGRATION_SUCCESS"
           do
-            grep -Fxq "$marker" \
+            if ! grep -Fxq "$marker" \
               "$WORK/logs/tests.log"
+            then
+              echo "MISSING_REQUIRED_MARKER: $marker"
+              exit 1
+            fi
           done
+
+          if grep -Eq \
+            'RELOCK_TLS_V15_TEST_FAILED:|EMERGENCY_CLEANUP_REQUIRED|EMERGENCY_RELOCK_UNCONFIRMED|CHILD_PROCESS_CLEANUP_FAILED' \
+            "$WORK/logs/tests.log"
+          then
+            echo "UNEXPECTED_RELOCK_FAILURE_EVIDENCE"
+            exit 1
+          fi
 
           grep -E \
             '^RELOCK_DELAY_SECONDS: [0-9]+[.][0-9]+$' \
             "$WORK/logs/tests.log"
 
           echo "REGRESSION_TLS_TESTS_PASSED: 68/68"
+          echo "SQL_EXPIRATION_FIX_RUNTIME_VERIFIED"
           echo "CRASH_RELOCK_INTEGRATION_VERIFIED"
 
       # ====================================
@@ -1028,7 +1057,7 @@ jobs:
           echo "RELOCK_RESOURCE_CLEANUP_SUCCESS"
 
       # ====================================
-      # 16. FINAL SECURITY REPORT
+      # 16. FINAL SECURITY REPORT V1.5.1
       # ====================================
 
       - name: Final independent relock security report
@@ -1038,9 +1067,16 @@ jobs:
           set -euo pipefail
 
           echo "AUTH_SECURITY_VERSION: 1.5"
-          echo "RELOCK_WORKFLOW_VERSION: 1.5"
+          echo "RELOCK_WORKFLOW_VERSION: 1.5.1"
+          echo "RELOCK_TLS_TEST_VERSION: 1.5.1"
 
           echo "SOURCE_FINGERPRINTS_VERIFIED: 12/12"
+          echo "RELOCK_V151_SOURCE_FINGERPRINT_VERIFIED"
+
+          echo "SQL_EXPIRATION_FORMAT_VERIFIED"
+          echo "SQL_EXPIRATION_CAST_FIX_SUCCESS"
+          echo "DATABASE_EXPIRATION_SQL_FIX_VERIFIED"
+          echo "SQL_EXPIRATION_FIX_RUNTIME_VERIFIED"
 
           echo "REGRESSION_TESTS_PASSED: 60/60"
           echo "REAL_TLS_TESTS_PASSED: 8/8"
@@ -1069,3 +1105,4 @@ jobs:
           echo "KEEP_ALL_CONNECTIONS_LOCKED"
 
           echo "RELOCK_TLS_V15_WORKFLOW_SUCCESS"
+          echo "RELOCK_TLS_V151_WORKFLOW_SUCCESS"
