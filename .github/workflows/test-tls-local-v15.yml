@@ -1,0 +1,914 @@
+# File: .github/workflows/test-tls-local-v15.yml
+# Commit: Add isolated TLS integration workflow V1.5
+# DOGE AI SCALPER PRO
+# Step 230.7.3.7.14.6.6.4
+
+name: Test Local TLS Security V1.5
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: "Isolated TLS test approval"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-probe-db-auth-test
+  cancel-in-progress: false
+
+jobs:
+
+  local-tls-integration:
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 25
+
+    env:
+
+      REQUEST_APPROVAL: ${{ inputs.approval }}
+
+      REQUEST_EVENT: ${{ github.event_name }}
+
+      REQUEST_REF: ${{ github.ref }}
+
+      SUPABASE_URL: ""
+
+      SUPABASE_SERVICE_ROLE_KEY: ""
+
+      SUPABASE_URL_V2: ""
+
+      SUPABASE_SERVICE_ROLE_KEY_V2: ""
+
+      DOGE_PROBE_DB_PASSWORD: ""
+
+      DOGE_DB_TEST_APPROVAL: ""
+
+      DOGE_PAPER_ACTIVATION: ""
+
+      DOGE_MARKET_START: ""
+
+      DATABASE_URL: ""
+
+      PYTHON_IMAGE: "python@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1"
+
+      POSTGRES_IMAGE: "postgres:17"
+
+    steps:
+
+      # ====================================
+      # 1. MANUAL APPROVAL
+      # ====================================
+
+      - name: Validate TLS approval
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$REQUEST_EVENT" = "workflow_dispatch"
+
+          test "$REQUEST_REF" = "refs/heads/main"
+
+          test "$REQUEST_APPROVAL" = \
+            "ALLOW_ISOLATED_TLS_V15"
+
+          echo "TLS_APPROVAL_VERIFIED"
+
+          echo "PRODUCTION_AUTHENTICATION_LOCKED"
+
+      # ====================================
+      # 2. CHECKOUT
+      # ====================================
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      # ====================================
+      # 3. SOURCE INTEGRITY
+      # ====================================
+
+      - name: Verify source integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for name in \
+            SUPABASE_URL \
+            SUPABASE_SERVICE_ROLE_KEY \
+            SUPABASE_URL_V2 \
+            SUPABASE_SERVICE_ROLE_KEY_V2 \
+            DOGE_PROBE_DB_PASSWORD \
+            DOGE_DB_TEST_APPROVAL \
+            DOGE_PAPER_ACTIVATION \
+            DOGE_MARKET_START \
+            DATABASE_URL
+          do
+
+            test -z "${!name:-}"
+
+          done
+
+          verify_file() {
+
+            test -f "$1"
+
+            test ! -L "$1"
+
+            test "$(git hash-object "$1")" = "$2"
+
+          }
+
+          verify_file \
+            test_probe_db_connection.py \
+            28cf4d25bd45bc0fd9d7d7c057355d935c4b4b9e
+
+          verify_file \
+            requirements-probe-auth.txt \
+            2b54ee3a6912b98121e0ba0cbb791ce54b6a8541
+
+          verify_file \
+            probe_auth_local.py \
+            4e4c9ce677b968663c93f179522fefd37181fd84
+
+          verify_file \
+            probe_relock_guard.py \
+            91553c26c8d1efea2c2ca39d4476e5e298cfee7b
+
+          verify_file \
+            test_probe_auth_v15.py \
+            02115bbff7da67bf9c017c515599a42d8947fea6
+
+          verify_file \
+            run_probe_auth_v15.py \
+            b3a846803931bf04f55890b0438fbcdd3f603972
+
+          verify_file \
+            test_tls_local_v15.py \
+            1c97a2e730bbcd3c14e9767539d3df58430047bf
+
+          verify_file \
+            generate_tls_certificates_v15.sh \
+            cad4d5160d1b90d1c861b9643408dfca95ecdc0e
+
+          verify_file \
+            prepare_tls_postgres_v15.sh \
+            1bb5af3ce0e2a66d6d0870edf7505e949b8f76f5
+
+          bash -n generate_tls_certificates_v15.sh
+
+          bash -n prepare_tls_postgres_v15.sh
+
+          echo "SOURCE_INTEGRITY_VERIFIED"
+
+          echo "SHELL_SYNTAX_VERIFIED"
+
+          echo "PRODUCTION_CREDENTIALS_NOT_INJECTED"
+
+      # ====================================
+      # 4. MINIMAL SOURCE DIRECTORY
+      # ====================================
+
+      - name: Prepare isolated files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-tls-v15"
+
+          mkdir -p "$WORK/source"
+
+          mkdir -p "$WORK/wheels"
+
+          mkdir -p "$WORK/tls-output"
+
+          chmod 700 "$WORK"
+
+          chmod 755 "$WORK/source"
+
+          chmod 755 "$WORK/wheels"
+
+          chmod 700 "$WORK/tls-output"
+
+          for file in \
+            test_probe_db_connection.py \
+            probe_auth_local.py \
+            probe_relock_guard.py \
+            test_probe_auth_v15.py \
+            run_probe_auth_v15.py \
+            test_tls_local_v15.py \
+            generate_tls_certificates_v15.sh \
+            prepare_tls_postgres_v15.sh \
+            requirements-probe-auth.txt
+          do
+
+            cp "$file" "$WORK/source/$file"
+
+            chmod 644 "$WORK/source/$file"
+
+          done
+
+          echo "MINIMAL_SOURCE_DIRECTORY_READY"
+
+          echo "PRODUCTION_ENGINE_FILES_EXCLUDED"
+
+      # ====================================
+      # 5. RUNTIME IMAGES
+      # ====================================
+
+      - name: Prepare runtime images
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker pull \
+            --platform linux/amd64 \
+            "$PYTHON_IMAGE"
+
+          docker pull \
+            --platform linux/amd64 \
+            "$POSTGRES_IMAGE"
+
+          PYTHON_ID="$(docker image inspect \
+            "$PYTHON_IMAGE" \
+            --format '{{.Id}}')"
+
+          POSTGRES_ID="$(docker image inspect \
+            "$POSTGRES_IMAGE" \
+            --format '{{.Id}}')"
+
+          test -n "$PYTHON_ID"
+
+          test -n "$POSTGRES_ID"
+
+          echo "DOGE_PYTHON_ID=$PYTHON_ID" \
+            >> "$GITHUB_ENV"
+
+          echo "DOGE_POSTGRES_ID=$POSTGRES_ID" \
+            >> "$GITHUB_ENV"
+
+          PG_UID="$(docker run --rm \
+            --network none \
+            --entrypoint id \
+            "$POSTGRES_ID" \
+            -u postgres)"
+
+          PG_GID="$(docker run --rm \
+            --network none \
+            --entrypoint id \
+            "$POSTGRES_ID" \
+            -g postgres)"
+
+          test "$PG_UID" -ne 0
+
+          echo "DOGE_PG_UID=$PG_UID" \
+            >> "$GITHUB_ENV"
+
+          echo "DOGE_PG_GID=$PG_GID" \
+            >> "$GITHUB_ENV"
+
+          docker run --rm \
+            --network none \
+            --entrypoint bash \
+            "$POSTGRES_ID" \
+            -ec '
+              command -v openssl
+              command -v postgres
+              command -v initdb
+              command -v pg_ctl
+              openssl version
+              postgres --version
+            '
+
+          echo "RUNTIME_IMAGES_READY"
+
+          echo "OPENSSL_AVAILABLE"
+
+          echo "POSTGRES_NON_ROOT_ID_VERIFIED"
+
+      # ====================================
+      # 6. HASH VERIFIED DEPENDENCIES
+      # ====================================
+
+      - name: Download verified dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-tls-v15"
+
+          docker run --rm \
+            --platform linux/amd64 \
+            --user "$(id -u):$(id -g)" \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m \
+            -e HOME=/tmp \
+            -v "$WORK/source:/source:ro" \
+            -v "$WORK/wheels:/wheels:rw" \
+            "$DOGE_PYTHON_ID" \
+            python -I -m pip \
+              --isolated download \
+              --disable-pip-version-check \
+              --no-cache-dir \
+              --require-hashes \
+              --only-binary=:all: \
+              --index-url https://pypi.org/simple \
+              --dest /wheels \
+              -r /source/requirements-probe-auth.txt
+
+          COUNT="$(find "$WORK/wheels" \
+            -maxdepth 1 \
+            -type f \
+            -name '*.whl' | wc -l)"
+
+          test "$COUNT" -eq 3
+
+          chmod 644 "$WORK/wheels/"*.whl
+
+          echo "HASH_VERIFIED_WHEELS: 3/3"
+
+      # ====================================
+      # 7. GENERATE TLS CERTIFICATES
+      # ====================================
+
+      - name: Generate isolated TLS certificates
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-tls-v15"
+
+          docker run --rm \
+            --network none \
+            --user "$(id -u):$(id -g)" \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=128m \
+            -e HOME=/tmp \
+            -e DOGE_TLS_TEST_APPROVAL=ALLOW_ISOLATED_TLS_V15 \
+            -v "$WORK/source:/source:ro" \
+            -v "$WORK/tls-output:/tls-output:rw" \
+            --entrypoint bash \
+            "$DOGE_POSTGRES_ID" \
+            /source/generate_tls_certificates_v15.sh \
+            --generate-local-only \
+            2>&1 | tee "$WORK/certificate-results.log"
+
+          grep -Fxq \
+            "TLS_CERTIFICATE_GENERATOR_V15_SUCCESS" \
+            "$WORK/certificate-results.log"
+
+          test "$(find "$WORK/tls-output" \
+            -type f | wc -l)" -eq 6
+
+          for directory in \
+            valid-server \
+            expired-server
+          do
+
+            sudo chown -R \
+              "$DOGE_PG_UID:$DOGE_PG_GID" \
+              "$WORK/tls-output/$directory"
+
+            sudo chmod 700 \
+              "$WORK/tls-output/$directory"
+
+            sudo chmod 600 \
+              "$WORK/tls-output/$directory/server.key"
+
+            sudo chmod 644 \
+              "$WORK/tls-output/$directory/server.crt"
+
+          done
+
+          echo "SERVER_CERTIFICATE_OWNERSHIP_READY"
+
+          echo "CERTIFICATE_GENERATION_VERIFIED"
+
+      # ====================================
+      # 8. START VALID TLS SERVER
+      # ====================================
+
+      - name: Start trusted PostgreSQL TLS server
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-tls-v15"
+
+          VALID="doge-tls-valid-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          docker run -d \
+            --name "$VALID" \
+            --network none \
+            --user "$DOGE_PG_UID:$DOGE_PG_GID" \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 768m \
+            --pids-limit 128 \
+            --tmpfs "/var/lib/postgresql/data:rw,nosuid,nodev,mode=0700,uid=$DOGE_PG_UID,gid=$DOGE_PG_GID,size=256m" \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=64m \
+            -e PGDATA=/var/lib/postgresql/data \
+            -e HOME=/tmp \
+            -e DOGE_TLS_TEST_APPROVAL=ALLOW_ISOLATED_TLS_V15 \
+            -v "$WORK/source:/source:ro" \
+            -v "$WORK/tls-output/valid-server:/server-certificates:ro" \
+            --entrypoint bash \
+            "$DOGE_POSTGRES_ID" \
+            /source/prepare_tls_postgres_v15.sh \
+            --valid-server
+
+          test "$(docker inspect "$VALID" \
+            --format '{{.HostConfig.NetworkMode}}')" = "none"
+
+          test -z "$(docker port "$VALID")"
+
+          echo "TRUSTED_TLS_SERVER_CONTAINER_CREATED"
+
+      # ====================================
+      # 9. START EXPIRED TLS SERVER
+      # ====================================
+
+      - name: Start expired PostgreSQL TLS server
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-tls-v15"
+
+          VALID="doge-tls-valid-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          EXPIRED="doge-tls-expired-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          docker run -d \
+            --name "$EXPIRED" \
+            --network "container:$VALID" \
+            --user "$DOGE_PG_UID:$DOGE_PG_GID" \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 768m \
+            --pids-limit 128 \
+            --tmpfs "/var/lib/postgresql/data:rw,nosuid,nodev,mode=0700,uid=$DOGE_PG_UID,gid=$DOGE_PG_GID,size=256m" \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=64m \
+            -e PGDATA=/var/lib/postgresql/data \
+            -e HOME=/tmp \
+            -e DOGE_TLS_TEST_APPROVAL=ALLOW_ISOLATED_TLS_V15 \
+            -v "$WORK/source:/source:ro" \
+            -v "$WORK/tls-output/expired-server:/server-certificates:ro" \
+            --entrypoint bash \
+            "$DOGE_POSTGRES_ID" \
+            /source/prepare_tls_postgres_v15.sh \
+            --expired-server
+
+          echo "EXPIRED_TLS_SERVER_CONTAINER_CREATED"
+
+      # ====================================
+      # 10. VERIFY BOTH SERVERS
+      # ====================================
+
+      - name: Verify TLS server readiness
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VALID="doge-tls-valid-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          EXPIRED="doge-tls-expired-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          wait_server() {
+
+            local container="$1"
+
+            local port="$2"
+
+            local ready=0
+
+            for attempt in $(seq 1 90)
+            do
+
+              test "$(docker inspect "$container" \
+                --format '{{.State.Running}}')" = "true"
+
+              if docker logs "$container" 2>&1 \
+                | grep -Fxq \
+                "LOCAL_TLS_SERVER_PREPARATION_SUCCESS"
+              then
+
+                if docker exec "$container" \
+                  psql -X \
+                    -h /tmp/doge-pg-socket \
+                    -p "$port" \
+                    -U postgres \
+                    -d postgres \
+                    -At \
+                    -v ON_ERROR_STOP=1 \
+                    -c "SELECT 1" \
+                    2>/dev/null | grep -Fxq 1
+                then
+
+                  ready=1
+
+                  break
+
+                fi
+
+              fi
+
+              sleep 1
+
+            done
+
+            test "$ready" -eq 1
+
+            docker exec "$container" \
+              bash -ec '
+                test "$(ls -1 /sys/class/net)" = "lo"
+                test "$(id -u)" -ne 0
+              '
+
+          }
+
+          wait_server "$VALID" 55432
+
+          wait_server "$EXPIRED" 55433
+
+          echo "TRUSTED_TLS_SERVER_READY"
+
+          echo "EXPIRED_TLS_SERVER_READY"
+
+          echo "BOTH_SERVERS_NETWORK_ISOLATED"
+
+      # ====================================
+      # 11. RUN REGRESSION AND TLS TESTS
+      # ====================================
+
+      - name: Run sixty regression and eight TLS tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-tls-v15"
+
+          VALID="doge-tls-valid-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          EXPIRED="doge-tls-expired-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          CLIENT="doge-tls-client-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          docker create \
+            --name "$CLIENT" \
+            --network "container:$VALID" \
+            --user 65534:65534 \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 768m \
+            --pids-limit 128 \
+            --cpus 2 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=128m \
+            --tmpfs /runtime:rw,nosuid,nodev,exec,mode=1777,size=256m \
+            -e HOME=/tmp \
+            -e DOGE_TLS_TEST_APPROVAL=ALLOW_ISOLATED_TLS_V15 \
+            -v "$WORK/source:/source:ro" \
+            -v "$WORK/wheels:/wheels:ro" \
+            -v "$WORK/tls-output/client:/certificates:ro" \
+            -w /source \
+            "$DOGE_PYTHON_ID" \
+            /bin/sh -ec '
+              umask 077
+
+              test "$(id -u)" -ne 0
+
+              test "$(ls -1 /sys/class/net)" = "lo"
+
+              python -I -m venv /runtime/doge-venv
+
+              PYTHON=/runtime/doge-venv/bin/python
+
+              "$PYTHON" -I -m pip \
+                --isolated install \
+                --disable-pip-version-check \
+                --no-cache-dir \
+                --no-index \
+                --require-hashes \
+                --only-binary=:all: \
+                --find-links /wheels \
+                -r /source/requirements-probe-auth.txt
+
+              "$PYTHON" -I -m pip --isolated check
+
+              "$PYTHON" -I -c "
+          import sys
+          import psycopg
+          from importlib.metadata import version
+
+          assert sys.version_info[:2] == (3, 11)
+          assert version(\"psycopg\") == \"3.2.9\"
+          assert version(\"psycopg-binary\") == \"3.2.9\"
+          assert version(\"typing-extensions\") == \"4.16.0\"
+          assert psycopg.pq.__impl__ == \"binary\"
+
+          print(\"TLS_RUNTIME_VERIFIED\")
+          "
+
+              "$PYTHON" -B -E -s \
+                /source/run_probe_auth_v15.py \
+                --offline
+
+              "$PYTHON" -B -E -s \
+                /source/test_tls_local_v15.py \
+                --isolated-tls
+            '
+
+          VALID_ID="$(docker inspect "$VALID" \
+            --format '{{.Id}}')"
+
+          test "$(docker inspect "$VALID" \
+            --format '{{.HostConfig.NetworkMode}}')" = "none"
+
+          for container in "$EXPIRED" "$CLIENT"
+          do
+
+            MODE="$(docker inspect "$container" \
+              --format '{{.HostConfig.NetworkMode}}')"
+
+            case "$MODE" in
+
+              "container:$VALID"|"container:$VALID_ID")
+
+                ;;
+
+              *)
+
+                echo "UNSAFE_NETWORK_CONFIGURATION"
+
+                exit 1
+
+                ;;
+
+            esac
+
+          done
+
+          for container in "$VALID" "$EXPIRED" "$CLIENT"
+          do
+
+            test "$(docker inspect "$container" \
+              --format '{{.HostConfig.Privileged}}')" = "false"
+
+            test "$(docker inspect "$container" \
+              --format '{{.HostConfig.ReadonlyRootfs}}')" = "true"
+
+          done
+
+          echo "CONTAINER_ISOLATION_VERIFIED"
+
+          docker start -a "$CLIENT" \
+            2>&1 | tee "$WORK/test-results.log"
+
+          test "$(docker inspect "$CLIENT" \
+            --format '{{.State.ExitCode}}')" -eq 0
+
+          for marker in \
+            "COMBINED_AUTH_TESTS_PASSED: 60/60" \
+            "AUTH_SECURITY_V15_COMBINED_SUCCESS" \
+            "TLS_01_TRUSTED_CERTIFICATE_ACCEPTED" \
+            "TLS_02_UNTRUSTED_AUTHORITY_REJECTED" \
+            "TLS_03_EXPIRED_CERTIFICATE_REJECTED" \
+            "TLS_04_HOSTNAME_MISMATCH_REJECTED" \
+            "TLS_05_MISSING_ROOT_REJECTED" \
+            "TLS_06_UNENCRYPTED_CONNECTION_REJECTED" \
+            "TLS_07_NETWORK_ISOLATION_VERIFIED" \
+            "TLS_08_SECURE_SESSION_CLOSED" \
+            "REAL_TLS_TESTS_PASSED: 8/8" \
+            "LOCAL_TLS_V15_TEST_SUCCESS" \
+            "KEEP_ALL_CONNECTIONS_LOCKED"
+          do
+
+            grep -Fxq "$marker" \
+              "$WORK/test-results.log"
+
+          done
+
+          echo "COMBINED_REGRESSION_TLS_TESTS_PASSED: 68/68"
+
+      # ====================================
+      # 12. VERIFY BOTH DATABASES
+      # ====================================
+
+      - name: Verify both local wallets and sessions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VALID="doge-tls-valid-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          EXPIRED="doge-tls-expired-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          verify_database() {
+
+            local container="$1"
+
+            local port="$2"
+
+            local result
+
+            result="$(docker exec "$container" \
+              psql -X \
+                -h /tmp/doge-pg-socket \
+                -p "$port" \
+                -U postgres \
+                -d postgres \
+                -At \
+                -v ON_ERROR_STOP=1 \
+                -c "
+                  SELECT
+
+                    (
+                      SELECT count(*) = 1
+                        AND min(balance) = 100
+                        AND max(balance) = 100
+                      FROM public.test_wallet
+                    )
+
+                    AND
+
+                    (
+                      SELECT count(*) = 0
+                      FROM pg_catalog.pg_stat_activity
+                      WHERE usename IN (
+                        'doge_probe_login',
+                        'doge_probe_worker'
+                      )
+                    );
+                ")"
+
+            test "$result" = "t"
+
+          }
+
+          verify_database "$VALID" 55432
+
+          verify_database "$EXPIRED" 55433
+
+          echo "BOTH_LOCAL_WALLETS_UNCHANGED"
+
+          echo "REMAINING_PROBE_SESSIONS: ZERO"
+
+      # ====================================
+      # 13. FAILURE DIAGNOSTICS
+      # ====================================
+
+      - name: Inspect failed local containers
+        if: failure()
+        shell: bash
+        run: |
+          set -u
+
+          VALID="doge-tls-valid-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          EXPIRED="doge-tls-expired-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          for container in "$VALID" "$EXPIRED"
+          do
+
+            if docker container inspect \
+              "$container" >/dev/null 2>&1
+            then
+
+              docker logs --tail 100 "$container" \
+                2>&1 || true
+
+              docker exec "$container" \
+                sh -c '
+                  if [ -f /var/lib/postgresql/data/bootstrap.log ]; then
+                    tail -n 50 /var/lib/postgresql/data/bootstrap.log
+                  fi
+                ' 2>&1 || true
+
+            fi
+
+          done
+
+      # ====================================
+      # 14. CLEANUP
+      # ====================================
+
+      - name: Remove all isolated TLS resources
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CLIENT="doge-tls-client-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          EXPIRED="doge-tls-expired-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          VALID="doge-tls-valid-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          FAILED=0
+
+          for container in \
+            "$CLIENT" \
+            "$EXPIRED" \
+            "$VALID"
+          do
+
+            if docker container inspect \
+              "$container" >/dev/null 2>&1
+            then
+
+              docker rm -f -v "$container" || FAILED=1
+
+            fi
+
+            if docker container inspect \
+              "$container" >/dev/null 2>&1
+            then
+
+              FAILED=1
+
+            fi
+
+          done
+
+          sudo rm -rf -- \
+            "$RUNNER_TEMP/doge-tls-v15"
+
+          test ! -e "$RUNNER_TEMP/doge-tls-v15"
+
+          test "$FAILED" -eq 0
+
+          echo "LOCAL_TLS_CONTAINERS_REMOVED"
+
+          echo "TEMPORARY_CERTIFICATES_REMOVED"
+
+          echo "TEMPORARY_PRIVATE_KEYS_REMOVED"
+
+          echo "LOCAL_DATABASE_FILES_REMOVED"
+
+          echo "TLS_RESOURCE_CLEANUP_SUCCESS"
+
+      # ====================================
+      # 15. FINAL SECURITY REPORT
+      # ====================================
+
+      - name: Final TLS security report
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "AUTH_SECURITY_VERSION: 1.5"
+
+          echo "REGRESSION_TESTS_PASSED: 60/60"
+
+          echo "REAL_TLS_TESTS_PASSED: 8/8"
+
+          echo "TOTAL_REGRESSION_TLS_TESTS: 68/68"
+
+          echo "TLS_VERIFY_FULL_VERIFIED"
+
+          echo "UNTRUSTED_CERTIFICATE_REJECTED"
+
+          echo "EXPIRED_CERTIFICATE_REJECTED"
+
+          echo "HOSTNAME_MISMATCH_REJECTED"
+
+          echo "MISSING_ROOT_CERTIFICATE_REJECTED"
+
+          echo "UNENCRYPTED_CONNECTION_REJECTED"
+
+          echo "BOTH_LOCAL_WALLETS_UNCHANGED"
+
+          echo "REMAINING_PROBE_SESSIONS: ZERO"
+
+          echo "PRODUCTION_DATABASE_CONNECTIONS: ZERO"
+
+          echo "PRODUCTION_CREDENTIALS_NOT_USED"
+
+          echo "PRODUCTION_FINANCIAL_WRITES: ZERO"
+
+          echo "REAL_MARKET_REQUESTS: ZERO"
+
+          echo "PRODUCTION_AUTHENTICATION_HARD_LOCKED"
+
+          echo "LOCAL_AUTHENTICATION_HARD_LOCKED"
+
+          echo "INDEPENDENT_RELOCK_INTEGRATION_PENDING"
+
+          echo "TRADING_ENGINE_NOT_STARTED"
+
+          echo "KEEP_ALL_CONNECTIONS_LOCKED"
+
+          echo "TLS_LOCAL_V15_WORKFLOW_SUCCESS"
