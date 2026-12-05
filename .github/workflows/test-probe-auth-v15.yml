@@ -1,7 +1,7 @@
 # File: .github/workflows/test-probe-auth-v15.yml
-# Commit: Add protected offline authentication workflow V1.5
+# Commit: Fix isolated authentication workflow V1.5.1
 # DOGE AI SCALPER PRO
-# Step 230.7.3.7.14.6.4.5
+# Step 230.7.3.7.14.6.4.5.1
 
 name: Test Authentication Security V1.5
 
@@ -40,9 +40,7 @@ jobs:
           set -euo pipefail
 
           test "$REQUEST_EVENT" = "workflow_dispatch"
-
           test "$REQUEST_REF" = "refs/heads/main"
-
           test "$REQUEST_APPROVAL" = "ALLOW_OFFLINE_V15"
 
           echo "MANUAL_APPROVAL_VERIFIED"
@@ -67,6 +65,8 @@ jobs:
       DOGE_PAPER_ACTIVATION: ""
       DOGE_MARKET_START: ""
       DATABASE_URL: ""
+
+      DOGE_IMAGE_REF: "python@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1"
 
     steps:
 
@@ -137,6 +137,8 @@ jobs:
           mkdir -p "$WORK/wheels"
 
           chmod 700 "$WORK"
+          chmod 755 "$WORK/source"
+          chmod 755 "$WORK/wheels"
 
           for file in \
             test_probe_db_connection.py \
@@ -150,26 +152,28 @@ jobs:
             test ! -L "$file"
 
             cp "$file" "$WORK/source/$file"
+
+            chmod 644 "$WORK/source/$file"
           done
 
           echo "MINIMAL_TEST_SOURCE_PREPARED"
           echo "PRODUCTION_ENGINE_FILES_EXCLUDED"
 
       # ====================================
-      # 5. PREPARE PYTHON CONTAINER
+      # 5. PREPARE PINNED PYTHON IMAGE
       # ====================================
 
-      - name: Prepare Python runtime image
+      - name: Prepare pinned Python runtime
         shell: bash
         run: |
           set -euo pipefail
 
           docker pull \
             --platform linux/amd64 \
-            python:3.11-slim-bookworm
+            "$DOGE_IMAGE_REF"
 
           IMAGE_ID="$(docker image inspect \
-            python:3.11-slim-bookworm \
+            "$DOGE_IMAGE_REF" \
             --format '{{.Id}}')"
 
           test -n "$IMAGE_ID"
@@ -177,10 +181,11 @@ jobs:
           echo "DOGE_TEST_IMAGE=$IMAGE_ID" \
             >> "$GITHUB_ENV"
 
+          echo "PYTHON_IMAGE_DIGEST_PINNED"
           echo "PYTHON_RUNTIME_IMAGE_READY"
 
       # ====================================
-      # 6. DOWNLOAD VERIFIED WHEELS
+      # 6. DOWNLOAD WITH CORRECT USER
       # ====================================
 
       - name: Download hash-verified dependencies
@@ -190,21 +195,37 @@ jobs:
 
           WORK="$RUNNER_TEMP/doge-auth-v15"
 
+          RUNNER_UID="$(id -u)"
+          RUNNER_GID="$(id -g)"
+
+          test "$RUNNER_UID" -ne 0
+
           docker run --rm \
             --platform linux/amd64 \
+            --user "$RUNNER_UID:$RUNNER_GID" \
+            --read-only \
             --cap-drop ALL \
             --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+            -e HOME=/tmp \
             -v "$WORK/source:/source:ro" \
             -v "$WORK/wheels:/wheels:rw" \
             "$DOGE_TEST_IMAGE" \
-            python -I -m pip --isolated download \
-              --disable-pip-version-check \
-              --no-cache-dir \
-              --require-hashes \
-              --only-binary=:all: \
-              --index-url https://pypi.org/simple \
-              --dest /wheels \
-              -r /source/requirements-probe-auth.txt
+            /bin/sh -ec '
+              test -w /wheels
+
+              echo "WHEEL_DIRECTORY_WRITABLE"
+
+              python -I -m pip \
+                --isolated download \
+                --disable-pip-version-check \
+                --no-cache-dir \
+                --require-hashes \
+                --only-binary=:all: \
+                --index-url https://pypi.org/simple \
+                --dest /wheels \
+                -r /source/requirements-probe-auth.txt
+            '
 
           COUNT="$(find "$WORK/wheels" \
             -maxdepth 1 \
@@ -213,10 +234,13 @@ jobs:
 
           test "$COUNT" -eq 3
 
+          chmod 644 "$WORK/wheels/"*.whl
+
+          echo "WHEEL_PERMISSION_FIX_SUCCESS"
           echo "HASH_VERIFIED_WHEELS: 3/3"
 
       # ====================================
-      # 7. RUN NETWORK ISOLATED TESTS
+      # 7. NETWORK ISOLATED TESTS
       # ====================================
 
       - name: Run sixty isolated security tests
@@ -240,11 +264,18 @@ jobs:
             --cpus 2 \
             --user 65534:65534 \
             --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+            -e HOME=/tmp \
             -v "$WORK/source:/source:ro" \
             -v "$WORK/wheels:/wheels:ro" \
             -w /source \
             "$DOGE_TEST_IMAGE" \
             /bin/sh -ec '
+              test -r /source/requirements-probe-auth.txt
+
+              test -r /source/run_probe_auth_v15.py
+
+              test -w /tmp
+
               python -I -m venv /tmp/doge-venv
 
               PYTHON=/tmp/doge-venv/bin/python
@@ -317,7 +348,7 @@ jobs:
           print(\"PYTHON_SYNTAX_VERIFIED\")
           "
 
-              "$PYTHON" -E -s \
+              "$PYTHON" -B -E -s \
                 /source/run_probe_auth_v15.py \
                 --offline
             '
@@ -417,7 +448,9 @@ jobs:
         run: |
           set -euo pipefail
 
+          echo "WORKFLOW_VERSION: 1.5.1"
           echo "AUTH_SECURITY_VERSION: 1.5"
+
           echo "V14_REGRESSION_TESTS: 40/40"
           echo "V15_PREPARATION_TESTS: 20/20"
           echo "TOTAL_OFFLINE_TESTS: 60/60"
