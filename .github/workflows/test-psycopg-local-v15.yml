@@ -1,0 +1,661 @@
+# File: .github/workflows/test-psycopg-local-v15.yml
+# Commit: Add isolated PostgreSQL 17 psycopg workflow V1.5
+# DOGE AI SCALPER PRO
+# Step 230.7.3.7.14.6.5.2
+
+name: Test Local Psycopg Integration V1.5
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: "Isolated local integration approval"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doge-probe-db-auth-test
+  cancel-in-progress: false
+
+jobs:
+
+  local-integration:
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    env:
+      REQUEST_APPROVAL: ${{ inputs.approval }}
+      REQUEST_EVENT: ${{ github.event_name }}
+      REQUEST_REF: ${{ github.ref }}
+
+      SUPABASE_URL: ""
+      SUPABASE_SERVICE_ROLE_KEY: ""
+      SUPABASE_URL_V2: ""
+      SUPABASE_SERVICE_ROLE_KEY_V2: ""
+      DOGE_PROBE_DB_PASSWORD: ""
+      DOGE_DB_TEST_APPROVAL: ""
+      DOGE_PAPER_ACTIVATION: ""
+      DOGE_MARKET_START: ""
+      DATABASE_URL: ""
+
+      PYTHON_IMAGE: "python@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1"
+
+      POSTGRES_IMAGE: "postgres:17"
+
+    steps:
+
+      # ====================================
+      # 1. MANUAL APPROVAL
+      # ====================================
+
+      - name: Validate local approval
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$REQUEST_EVENT" = "workflow_dispatch"
+          test "$REQUEST_REF" = "refs/heads/main"
+
+          test "$REQUEST_APPROVAL" = \
+            "ALLOW_ISOLATED_PSYCOPG_V15"
+
+          echo "LOCAL_APPROVAL_VERIFIED"
+          echo "PRODUCTION_AUTHENTICATION_LOCKED"
+
+      # ====================================
+      # 2. CHECKOUT
+      # ====================================
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      # ====================================
+      # 3. VERIFY SAFETY
+      # ====================================
+
+      - name: Verify environment and source integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for name in \
+            SUPABASE_URL \
+            SUPABASE_SERVICE_ROLE_KEY \
+            SUPABASE_URL_V2 \
+            SUPABASE_SERVICE_ROLE_KEY_V2 \
+            DOGE_PROBE_DB_PASSWORD \
+            DOGE_DB_TEST_APPROVAL \
+            DOGE_PAPER_ACTIVATION \
+            DOGE_MARKET_START \
+            DATABASE_URL
+          do
+            test -z "${!name:-}"
+          done
+
+          test "$(git hash-object test_probe_db_connection.py)" = \
+            "28cf4d25bd45bc0fd9d7d7c057355d935c4b4b9e"
+
+          test "$(git hash-object requirements-probe-auth.txt)" = \
+            "2b54ee3a6912b98121e0ba0cbb791ce54b6a8541"
+
+          test "$(git hash-object probe_auth_local.py)" = \
+            "4e4c9ce677b968663c93f179522fefd37181fd84"
+
+          test "$(git hash-object test_psycopg_local_v15.py)" = \
+            "ebd8ff07985e5439ab05be4b88e77995cf4cc941"
+
+          echo "PRODUCTION_CREDENTIALS_NOT_INJECTED"
+          echo "SOURCE_INTEGRITY_VERIFIED"
+
+      # ====================================
+      # 4. PREPARE MINIMAL FILES
+      # ====================================
+
+      - name: Prepare isolated source directory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-psycopg-v15"
+
+          mkdir -p "$WORK/source"
+          mkdir -p "$WORK/wheels"
+
+          chmod 700 "$WORK"
+          chmod 755 "$WORK/source"
+          chmod 755 "$WORK/wheels"
+
+          for file in \
+            test_probe_db_connection.py \
+            probe_auth_local.py \
+            probe_relock_guard.py \
+            test_probe_auth_v15.py \
+            run_probe_auth_v15.py \
+            test_psycopg_local_v15.py \
+            requirements-probe-auth.txt
+          do
+            test -f "$file"
+            test ! -L "$file"
+
+            cp "$file" "$WORK/source/$file"
+
+            chmod 644 "$WORK/source/$file"
+          done
+
+          echo "MINIMAL_SOURCE_DIRECTORY_READY"
+          echo "PRODUCTION_ENGINE_FILES_EXCLUDED"
+
+      # ====================================
+      # 5. PREPARE RUNTIME IMAGES
+      # ====================================
+
+      - name: Prepare Python and PostgreSQL images
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker pull \
+            --platform linux/amd64 \
+            "$PYTHON_IMAGE"
+
+          docker pull \
+            --platform linux/amd64 \
+            "$POSTGRES_IMAGE"
+
+          PYTHON_ID="$(docker image inspect \
+            "$PYTHON_IMAGE" \
+            --format '{{.Id}}')"
+
+          POSTGRES_ID="$(docker image inspect \
+            "$POSTGRES_IMAGE" \
+            --format '{{.Id}}')"
+
+          test -n "$PYTHON_ID"
+          test -n "$POSTGRES_ID"
+
+          echo "DOGE_PYTHON_ID=$PYTHON_ID" \
+            >> "$GITHUB_ENV"
+
+          echo "DOGE_POSTGRES_ID=$POSTGRES_ID" \
+            >> "$GITHUB_ENV"
+
+          echo "PYTHON_IMAGE_READY"
+          echo "POSTGRESQL_IMAGE_READY"
+
+      # ====================================
+      # 6. DOWNLOAD VERIFIED WHEELS
+      # ====================================
+
+      - name: Download hash-verified dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-psycopg-v15"
+
+          docker run --rm \
+            --platform linux/amd64 \
+            --user "$(id -u):$(id -g)" \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m \
+            -e HOME=/tmp \
+            -v "$WORK/source:/source:ro" \
+            -v "$WORK/wheels:/wheels:rw" \
+            "$DOGE_PYTHON_ID" \
+            python -I -m pip \
+              --isolated download \
+              --disable-pip-version-check \
+              --no-cache-dir \
+              --require-hashes \
+              --only-binary=:all: \
+              --index-url https://pypi.org/simple \
+              --dest /wheels \
+              -r /source/requirements-probe-auth.txt
+
+          COUNT="$(find "$WORK/wheels" \
+            -maxdepth 1 \
+            -type f \
+            -name '*.whl' | wc -l)"
+
+          test "$COUNT" -eq 3
+
+          chmod 644 "$WORK/wheels/"*.whl
+
+          echo "HASH_VERIFIED_WHEELS: 3/3"
+
+      # ====================================
+      # 7. START ISOLATED POSTGRESQL
+      # ====================================
+
+      - name: Start isolated PostgreSQL 17
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DB="doge-pg-v15-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          docker run -d \
+            --name "$DB" \
+            --network none \
+            --memory 768m \
+            --pids-limit 128 \
+            --security-opt no-new-privileges \
+            -e POSTGRES_PASSWORD=LOCAL_ADMIN_V15_TEST_ONLY \
+            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+            -e POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256" \
+            "$DOGE_POSTGRES_ID" \
+            postgres \
+              -c listen_addresses=127.0.0.1 \
+              -c port=55432 \
+              -c ssl=off \
+              -c password_encryption=scram-sha-256
+
+          test "$(docker inspect "$DB" \
+            --format '{{.HostConfig.NetworkMode}}')" = "none"
+
+          test "$(docker inspect "$DB" \
+            --format '{{.HostConfig.Privileged}}')" = "false"
+
+          test -z "$(docker port "$DB")"
+
+          READY=0
+
+          for attempt in $(seq 1 60)
+          do
+            if docker exec \
+              -e PGPASSWORD=LOCAL_ADMIN_V15_TEST_ONLY \
+              "$DB" \
+              psql -X \
+                -h 127.0.0.1 \
+                -p 55432 \
+                -U postgres \
+                -d postgres \
+                -At \
+                -v ON_ERROR_STOP=1 \
+                -c "SELECT 1" \
+                2>/dev/null | grep -Fxq 1
+            then
+              READY=1
+              break
+            fi
+
+            sleep 1
+          done
+
+          test "$READY" -eq 1
+
+          echo "LOCAL_POSTGRESQL_READY"
+          echo "DATABASE_NETWORK_DISABLED"
+          echo "NO_PUBLISHED_DATABASE_PORTS"
+
+      # ====================================
+      # 8. CREATE LOCAL FIXTURES
+      # ====================================
+
+      - name: Create local roles and test wallet
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DB="doge-pg-v15-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          docker exec -i \
+            -e PGPASSWORD=LOCAL_ADMIN_V15_TEST_ONLY \
+            "$DB" \
+            psql -X \
+              -h 127.0.0.1 \
+              -p 55432 \
+              -U postgres \
+              -d postgres \
+              -v ON_ERROR_STOP=1 <<'SQL'
+
+          BEGIN;
+
+          CREATE ROLE doge_probe_login
+            LOGIN
+            NOSUPERUSER
+            NOCREATEDB
+            NOCREATEROLE
+            NOINHERIT
+            NOREPLICATION
+            NOBYPASSRLS
+            CONNECTION LIMIT 1
+            PASSWORD 'LOCAL_AUTH_V15_TEST_ONLY';
+
+          CREATE ROLE doge_probe_worker
+            NOLOGIN
+            NOSUPERUSER
+            NOCREATEDB
+            NOCREATEROLE
+            NOINHERIT
+            NOREPLICATION
+            NOBYPASSRLS
+            CONNECTION LIMIT 0;
+
+          GRANT doge_probe_worker
+            TO doge_probe_login
+            WITH ADMIN FALSE,
+                 INHERIT FALSE,
+                 SET TRUE;
+
+          REVOKE ALL ON DATABASE postgres
+            FROM PUBLIC;
+
+          GRANT CONNECT ON DATABASE postgres
+            TO doge_probe_login;
+
+          REVOKE ALL ON SCHEMA public
+            FROM PUBLIC;
+
+          GRANT USAGE ON SCHEMA public
+            TO doge_probe_login,
+               doge_probe_worker;
+
+          CREATE TABLE public.test_wallet (
+            id integer PRIMARY KEY,
+            balance numeric NOT NULL
+          );
+
+          INSERT INTO public.test_wallet
+            VALUES (1, 100);
+
+          ALTER TABLE public.test_wallet
+            ENABLE ROW LEVEL SECURITY;
+
+          REVOKE ALL ON public.test_wallet
+            FROM PUBLIC,
+                 doge_probe_login,
+                 doge_probe_worker;
+
+          COMMIT;
+
+          DO $$
+          BEGIN
+
+            IF current_setting(
+              'server_version_num'
+            )::integer NOT BETWEEN 170000 AND 179999
+            THEN
+              RAISE EXCEPTION 'Invalid PostgreSQL version';
+            END IF;
+
+            IF (
+              SELECT count(*)
+              FROM public.test_wallet
+              WHERE id = 1 AND balance = 100
+            ) <> 1
+            THEN
+              RAISE EXCEPTION 'Invalid wallet fixture';
+            END IF;
+
+          END;
+          $$;
+
+          SQL
+
+          echo "POSTGRESQL_17_VERIFIED"
+          echo "LOCAL_ROLES_CREATED"
+          echo "LOCAL_WALLET_FIXTURE_CREATED"
+
+      # ====================================
+      # 9. RUN OFFLINE REGRESSION
+      #    AND REAL LOCAL PSYCOPG
+      # ====================================
+
+      - name: Run regression and real local psycopg
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$RUNNER_TEMP/doge-psycopg-v15"
+
+          DB="doge-pg-v15-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          CLIENT="doge-client-v15-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          docker create \
+            --name "$CLIENT" \
+            --network "container:$DB" \
+            --platform linux/amd64 \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --pids-limit 128 \
+            --memory 768m \
+            --cpus 2 \
+            --user 65534:65534 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=128m \
+            --tmpfs /runtime:rw,nosuid,nodev,exec,mode=1777,size=256m \
+            -e HOME=/tmp \
+            -e DOGE_LOCAL_TEST_APPROVAL=ALLOW_ISOLATED_PSYCOPG_V15 \
+            -v "$WORK/source:/source:ro" \
+            -v "$WORK/wheels:/wheels:ro" \
+            -w /source \
+            "$DOGE_PYTHON_ID" \
+            /bin/sh -ec '
+              umask 077
+
+              test "$(id -u)" -ne 0
+
+              python -I -m venv /runtime/doge-venv
+
+              PYTHON=/runtime/doge-venv/bin/python
+
+              "$PYTHON" -I -m pip \
+                --isolated install \
+                --disable-pip-version-check \
+                --no-cache-dir \
+                --no-index \
+                --require-hashes \
+                --only-binary=:all: \
+                --find-links /wheels \
+                -r /source/requirements-probe-auth.txt
+
+              "$PYTHON" -I -m pip --isolated check
+
+              "$PYTHON" -I -c "
+          import os
+          import sys
+          import psycopg
+          from importlib.metadata import version
+
+          assert sys.version_info[:2] == (3, 11)
+
+          assert set(os.listdir(\"/sys/class/net\")) == {\"lo\"}
+
+          assert version(\"psycopg\") == \"3.2.9\"
+          assert version(\"psycopg-binary\") == \"3.2.9\"
+          assert version(\"typing-extensions\") == \"4.16.0\"
+
+          assert psycopg.pq.__impl__ == \"binary\"
+
+          print(\"LOCAL_RUNTIME_VERIFIED\")
+          print(\"LOOPBACK_ONLY_NETWORK_VERIFIED\")
+          "
+
+              "$PYTHON" -B -E -s \
+                /source/run_probe_auth_v15.py \
+                --offline
+
+              "$PYTHON" -B -E -s \
+                /source/test_psycopg_local_v15.py \
+                --isolated-local
+            '
+
+          test "$(docker inspect "$DB" \
+            --format '{{.HostConfig.NetworkMode}}')" = "none"
+
+          MODE="$(docker inspect "$CLIENT" \
+            --format '{{.HostConfig.NetworkMode}}')"
+
+          DB_ID="$(docker inspect "$DB" \
+            --format '{{.Id}}')"
+
+          case "$MODE" in
+            "container:$DB"|"container:$DB_ID")
+              ;;
+            *)
+              echo "UNSAFE_CLIENT_NETWORK"
+              exit 1
+              ;;
+          esac
+
+          test "$(docker inspect "$CLIENT" \
+            --format '{{.Config.User}}')" = "65534:65534"
+
+          test "$(docker inspect "$CLIENT" \
+            --format '{{.HostConfig.ReadonlyRootfs}}')" = "true"
+
+          echo "CLIENT_ISOLATION_VERIFIED"
+
+          docker start -a "$CLIENT" \
+            2>&1 | tee "$WORK/test-results.log"
+
+          test "$(docker inspect "$CLIENT" \
+            --format '{{.State.ExitCode}}')" -eq 0
+
+          for marker in \
+            "COMBINED_AUTH_TESTS_PASSED: 60/60" \
+            "AUTH_SECURITY_V15_COMBINED_SUCCESS" \
+            "REAL_LOCAL_PSYCOPG_CONNECTED" \
+            "LOGIN_ROLE_VERIFIED" \
+            "WORKER_ROLE_VERIFIED" \
+            "MEMBERSHIP_GRANTOR_VERIFIED" \
+            "LOGIN_WALLET_ACCESS_DENIED" \
+            "WORKER_WALLET_ACCESS_DENIED" \
+            "TRANSACTION_TIMEOUTS_VERIFIED" \
+            "READ_ONLY_TRANSACTION_VERIFIED" \
+            "ORIGINAL_ROLE_RESTORED" \
+            "CLIENT_CONNECTION_CLOSED" \
+            "SERVER_SESSION_CLOSED" \
+            "LOCAL_WALLET_UNCHANGED" \
+            "LOCAL_PSYCOPG_INTEGRATION_SUCCESS"
+          do
+            grep -Fxq "$marker" \
+              "$WORK/test-results.log"
+          done
+
+          echo "LOCAL_INTEGRATION_EVIDENCE_VERIFIED"
+
+      # ====================================
+      # 10. FINAL DATABASE CHECK
+      # ====================================
+
+      - name: Verify wallet and remaining sessions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DB="doge-pg-v15-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          RESULT="$(docker exec \
+            -e PGPASSWORD=LOCAL_ADMIN_V15_TEST_ONLY \
+            "$DB" \
+            psql -X \
+              -h 127.0.0.1 \
+              -p 55432 \
+              -U postgres \
+              -d postgres \
+              -At \
+              -v ON_ERROR_STOP=1 \
+              -c "
+                SELECT
+                  (
+                    SELECT count(*) = 1
+                      AND min(balance) = 100
+                      AND max(balance) = 100
+                    FROM public.test_wallet
+                  )
+                  AND
+                  (
+                    SELECT count(*) = 0
+                    FROM pg_catalog.pg_stat_activity
+                    WHERE usename IN (
+                      'doge_probe_login',
+                      'doge_probe_worker'
+                    )
+                  );
+              ")"
+
+          test "$RESULT" = "t"
+
+          echo "LOCAL_WALLET_FINAL_CHECK_SUCCESS"
+          echo "REMAINING_PROBE_SESSIONS: ZERO"
+
+      # ====================================
+      # 11. CLEANUP
+      # ====================================
+
+      - name: Remove isolated database and client
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DB="doge-pg-v15-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          CLIENT="doge-client-v15-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          for container in "$CLIENT" "$DB"
+          do
+            if docker container inspect \
+              "$container" >/dev/null 2>&1
+            then
+              docker rm -f -v "$container"
+            fi
+
+            if docker container inspect \
+              "$container" >/dev/null 2>&1
+            then
+              echo "CONTAINER_CLEANUP_FAILED"
+              exit 1
+            fi
+          done
+
+          rm -rf "$RUNNER_TEMP/doge-psycopg-v15"
+
+          test ! -e "$RUNNER_TEMP/doge-psycopg-v15"
+
+          echo "LOCAL_DATABASE_REMOVED"
+          echo "LOCAL_CLIENT_REMOVED"
+          echo "LOCAL_TEMPORARY_FILES_REMOVED"
+          echo "LOCAL_INTEGRATION_CLEANUP_SUCCESS"
+
+      # ====================================
+      # 12. FINAL SECURITY REPORT
+      # ====================================
+
+      - name: Final local integration report
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "AUTH_SECURITY_VERSION: 1.5"
+          echo "REGRESSION_TESTS_PASSED: 60/60"
+
+          echo "REAL_LOCAL_PSYCOPG_VERIFIED"
+          echo "POSTGRESQL_17_INTEGRATION_VERIFIED"
+          echo "LOCAL_WALLET_UNCHANGED"
+          echo "REMAINING_PROBE_SESSIONS: ZERO"
+
+          echo "PRODUCTION_DATABASE_CONNECTIONS: ZERO"
+          echo "PRODUCTION_CREDENTIALS_NOT_USED"
+          echo "PRODUCTION_FINANCIAL_WRITES: ZERO"
+          echo "REAL_MARKET_REQUESTS: ZERO"
+
+          echo "PRODUCTION_AUTHENTICATION_HARD_LOCKED"
+          echo "REAL_TLS_TEST_PENDING"
+          echo "INDEPENDENT_RELOCK_INTEGRATION_PENDING"
+          echo "TRADING_ENGINE_NOT_STARTED"
+          echo "KEEP_ALL_CONNECTIONS_LOCKED"
+
+          echo "PSYCOPG_LOCAL_V15_WORKFLOW_SUCCESS"
